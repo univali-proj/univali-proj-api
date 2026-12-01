@@ -1,10 +1,10 @@
-﻿from enum import StrEnum
+from enum import StrEnum
 from functools import lru_cache
 from pathlib import Path
 import os
 
 from dotenv import dotenv_values
-from pydantic import model_validator
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BASE_DIR = Path(__file__).resolve().parents[2]
@@ -55,6 +55,8 @@ class Settings(BaseSettings):
 
     DATABASE_URL: str
     SECRET_KEY: str
+    JWT_ALGORITHM: str = "HS256"
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(default=60, gt=0)
 
     model_config = SettingsConfigDict(
         env_file=None,
