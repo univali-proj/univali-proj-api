@@ -77,6 +77,14 @@ necessário criar um `StripeClient` para cada chamada. A chave é compartilhada
 no processo, portanto todas as instâncias da aplicação nele usam a última
 configuração aplicada.
 
+O cadastro cria um cliente Stripe e associa seu identificador ao usuário. Se a
+Stripe falhar, o cadastro não é concluído; sem uma chave válida, não é possível
+cadastrar usuários. Execute as migrações antes de usar essa funcionalidade.
+Uma falha no banco depois da criação do cliente, ou uma falha de comunicação
+com resposta incerta da Stripe, pode deixar um cliente sem usuário associado
+na Stripe. Essas falhas são registradas nos logs; quando o identificador do
+cliente é conhecido, ele também é registrado.
+
 Documentação da API: https://docs.stripe.com/api
 
 # Alembic
