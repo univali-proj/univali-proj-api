@@ -87,6 +87,39 @@ cliente é conhecido, ele também é registrado.
 
 Documentação da API: https://docs.stripe.com/api
 
+## Painel administrativo
+
+As rotas abaixo exigem autenticação com perfil de administrador e usam o
+prefixo `/api/v1/admin`:
+
+- `GET /orders/count`: quantidade de pedidos pagos e ativos.
+- `GET /orders`: pedidos pagos e ativos, do mais recente para o mais antigo.
+- `GET /cake-sizes`, `/cake-flavors`, `/cake-decorations` e `/accompaniments`:
+  catálogo, incluindo itens ativos e inativos.
+- `POST` nos quatro caminhos de catálogo: cria um item.
+- `PUT` nos mesmos caminhos com `/{id}`: atualiza os campos informados;
+  campos omitidos ou `null` são ignorados.
+
+As listas aceitam `page` (padrão `1`) e `page_size` (padrão `20`, máximo
+`100`) e retornam `items`, `total`, `page` e `page_size`. O sabor é local e
+não tem preço: o campo `price` da resposta é `null`. Tamanhos, decorações e
+acompanhamentos recebem `name` e `price` em centavos no `POST`; `active` é
+opcional. No `PUT`, `name`, `price` e `active` são opcionais. Para sabores,
+envie apenas `name` e, opcionalmente, `active`.
+
+O cadastro dos itens com preço cria um Produto e um Preço na Stripe antes de
+salvá-los no banco. Ao alterar um preço, a API cria um novo Preço na Stripe e
+mantém apenas o atual no banco; o preço anterior não é arquivado ou excluído,
+para não interferir em sessões existentes. O nome e o estado ativo do produto
+também são sincronizados com a Stripe.
+
+Falhas da Stripe impedem o salvamento local. Falhas de comunicação podem deixar
+o resultado remoto incerto, e falhas ao confirmar a transação do banco podem
+deixar diferenças entre o banco e a Stripe. Nesses casos, verifique os logs e o
+catálogo antes de repetir a operação. No desenvolvimento local, operações que
+exigem comunicação com a Stripe precisam de uma chave válida; sabores
+continuam locais.
+
 # Alembic
 
 Para as migrações do banco de dados, usamos o Alembic. Certifique-se de usar `alembic upgrade head` para que seu banco esteja na versão mais recente. As migrações estão localizadas em `alembic/versions`.
