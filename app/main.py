@@ -2,6 +2,7 @@ import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
+import stripe
 from fastapi import FastAPI
 from fastapi.responses import PlainTextResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -30,6 +31,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or get_settings(load_environment())
     configure_logging(settings)
+    stripe.api_key = settings.STRIPE_SECRET_KEY
 
     app = FastAPI(
         title=settings.APP_NAME,
