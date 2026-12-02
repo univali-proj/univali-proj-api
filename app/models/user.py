@@ -29,3 +29,4 @@ class User(Base):
         default=UserRole.USER,
         server_default=UserRole.USER.value,
     )
+    stripe_id: Mapped[str | None] = mapped_column(String(255), unique=True, nullable=True)

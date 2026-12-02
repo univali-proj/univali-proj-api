@@ -64,9 +64,42 @@ O Docker Compose lê `.env` por padrão, mas não `.env.local`. Se as credenciai
 locais estiverem no segundo arquivo, use
 `docker compose --env-file .env --env-file .env.local up -d`.
 
+## Stripe
+
+Configure `STRIPE_SECRET_KEY` no ambiente com a chave secreta fornecida pelo
+responsável pela conta Stripe. O valor em `.env.example` é apenas um marcador
+e não permite chamadas à API. Sem uma chave, a aplicação ainda inicia, mas
+as chamadas à Stripe falharão.
+
+Na inicialização, a chave é configurada globalmente no SDK. Para usar a API,
+importe `stripe` e chame, por exemplo, `stripe.Customer.create(...)`; não é
+necessário criar um `StripeClient` para cada chamada. A chave é compartilhada
+no processo, portanto todas as instâncias da aplicação nele usam a última
+configuração aplicada.
+
+O cadastro cria um cliente Stripe e associa seu identificador ao usuário. Se a
+Stripe falhar, o cadastro não é concluído; sem uma chave válida, não é possível
+cadastrar usuários. Execute as migrações antes de usar essa funcionalidade.
+Uma falha no banco depois da criação do cliente, ou uma falha de comunicação
+com resposta incerta da Stripe, pode deixar um cliente sem usuário associado
+na Stripe. Essas falhas são registradas nos logs; quando o identificador do
+cliente é conhecido, ele também é registrado.
+
+Documentação da API: https://docs.stripe.com/api
+
 # Alembic
 
 Para as migrações do banco de dados, usamos o Alembic. Certifique-se de usar `alembic upgrade head` para que seu banco esteja na versão mais recente. As migrações estão localizadas em `alembic/versions`.
+
+Antes de executar a migração do administrador inicial, defina `ADMIN_EMAIL` e
+`ADMIN_PASSWORD` no ambiente da migração. Em desenvolvimento, eles podem ficar
+no `.env.local`; em produção e testes, devem ser variáveis de ambiente. A senha
+deve ter entre 6 e 128 caracteres e é armazenada apenas como hash. A migração
+cria um administrador ativo com ID `0`, nome `Admin` e sem cliente Stripe;
+o e-mail é usado para login. Ela exige uma conexão com o banco e falha se o ID
+ou o e-mail já estiver em uso. A migração não oferece downgrade automático,
+para evitar apagar uma conta que possa ter sido alterada ou utilizada.
+Após executar a migração, alterar essas variáveis não atualiza a conta criada.
 
 Caso faça uma entidade do banco, como as que estão em `app/models`, e precise fazer uma migração do banco de dados, use `alembic revision --autogenerate -m "Mensagem em inglês sobre o que a migração faz"`.
 
@@ -150,6 +183,7 @@ Nas configurações do **projeto do backend**, cadastre:
 | `DATABASE_URL` | URL de um PostgreSQL acessível pelo Vercel, com o driver `postgresql+psycopg://` e as opções TLS exigidas pelo provedor |
 | `SECRET_KEY` | Segredo longo e aleatório, exclusivo do ambiente |
 | `CORS_ORIGINS` | Lista JSON das origens HTTPS do frontend |
+| `STRIPE_SECRET_KEY` | Chave secreta da Stripe, quando disponível |
 
 `DEBUG` assume `false` em produção; não exporte `DEBUG=true` nesse ambiente.
 As rotas `/docs`, `/redoc` e OpenAPI também ficam desabilitadas em produção.

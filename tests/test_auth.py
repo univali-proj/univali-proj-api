@@ -2,6 +2,8 @@ import os
 from collections.abc import Generator
 from datetime import timedelta
 from typing import Annotated
+from unittest.mock import MagicMock
+from uuid import uuid4
 
 # Garante valores mínimos antes de importar `app.core.database` em ambiente sem `.env`.
 os.environ.setdefault("APP_ENV", "testing")
@@ -10,9 +12,11 @@ os.environ.setdefault("SECRET_KEY", "test-secret-key-with-at-least-32-bytes")
 
 import jwt
 import pytest
+import stripe
 from fastapi import Depends
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -29,6 +33,7 @@ from app.main import create_app
 from app.models.user import User, UserRole
 
 TEST_SECRET_KEY = "test-secret-key-with-at-least-32-bytes"
+REAL_STRIPE_CUSTOMER_CREATE = stripe.Customer.create
 
 
 @pytest.fixture()
@@ -62,7 +67,18 @@ def db_session() -> Generator[Session]:
 
 
 @pytest.fixture()
-def client(test_settings: Settings, db_session: Session) -> Generator[TestClient]:
+def stripe_customer_create(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+    create = MagicMock(side_effect=lambda **_: stripe.Customer(f"cus_{uuid4().hex}"))
+    monkeypatch.setattr(stripe.Customer, "create", create)
+    return create
+
+
+@pytest.fixture()
+def client(
+    test_settings: Settings,
+    db_session: Session,
+    stripe_customer_create: MagicMock,
+) -> Generator[TestClient]:
     app = create_app(test_settings)
 
     def override_get_db() -> Generator[Session]:
@@ -125,6 +141,100 @@ def test_public_endpoints_do_not_require_authentication(client: TestClient) -> N
     assert body["role"] == "user"
     assert body["active"] is True
     assert "password" not in body
+
+
+def test_registration_creates_and_associates_stripe_customer(
+    client: TestClient,
+    db_session: Session,
+    stripe_customer_create: MagicMock,
+) -> None:
+    name = "Maria"
+    email = "maria@example.com"
+    customer = stripe.Customer(f"cus_{uuid4().hex}")
+    stripe_customer_create.side_effect = None
+    stripe_customer_create.return_value = customer
+    response = client.post(
+        "/api/v1/auth/register",
+        json={"name": name, "email": email.upper(), "password": "segredo123"},
+    )
+
+    assert response.status_code == 201
+    user = db_session.scalar(select(User).where(User.email == email))
+    assert user is not None
+    assert stripe_customer_create.call_count == 1
+    assert stripe_customer_create.call_args.kwargs == {"name": name, "email": email}
+    assert user.stripe_id == customer.id
+
+    duplicate = client.post(
+        "/api/v1/auth/register",
+        json={"name": name, "email": email, "password": "segredo123"},
+    )
+    assert duplicate.status_code == 409
+    assert stripe_customer_create.call_count == 1
+
+
+@pytest.mark.parametrize("invalid_customer", [False, True])
+def test_registration_rolls_back_if_stripe_fails(
+    client: TestClient,
+    db_session: Session,
+    stripe_customer_create: MagicMock,
+    invalid_customer: bool,
+) -> None:
+    email = "maria@example.com"
+    if invalid_customer:
+        stripe_customer_create.side_effect = None
+        stripe_customer_create.return_value = stripe.Customer()
+    else:
+        stripe_customer_create.side_effect = stripe.APIConnectionError("Falha na conexão")
+
+    response = client.post(
+        "/api/v1/auth/register",
+        json={"name": "Maria", "email": email, "password": "segredo123"},
+    )
+
+    assert response.status_code == 502
+    assert db_session.scalar(select(User).where(User.email == email)) is None
+
+
+def test_registration_without_stripe_key_does_not_create_user(
+    client: TestClient,
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    email = "maria@example.com"
+    monkeypatch.setattr(stripe, "api_key", None)
+    monkeypatch.setattr(stripe.Customer, "create", REAL_STRIPE_CUSTOMER_CREATE)
+
+    response = client.post(
+        "/api/v1/auth/register",
+        json={"name": "Maria", "email": email, "password": "segredo123"},
+    )
+
+    assert response.status_code == 502
+    assert db_session.scalar(select(User).where(User.email == email)) is None
+
+
+def test_registration_rolls_back_if_database_commit_fails(
+    client: TestClient,
+    db_session: Session,
+    stripe_customer_create: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    email = "maria@example.com"
+    customer = stripe.Customer(f"cus_{uuid4().hex}\n")
+    stripe_customer_create.side_effect = None
+    stripe_customer_create.return_value = customer
+    monkeypatch.setattr(db_session, "commit", MagicMock(side_effect=SQLAlchemyError()))
+
+    with pytest.raises(SQLAlchemyError):
+        client.post(
+            "/api/v1/auth/register",
+            json={"name": "Maria", "email": email, "password": "segredo123"},
+        )
+
+    assert db_session.scalar(select(User).where(User.email == email)) is None
+    assert repr(customer.id) in caplog.text
 
 
 def test_register_hashes_password_and_rejects_duplicate_or_extra_fields(
