@@ -1,8 +1,11 @@
+import logging
 from typing import Annotated
 
+import stripe
 from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
@@ -20,6 +23,7 @@ from app.schemas.auth import LoginRequest, RegisterRequest, TokenResponse
 from app.schemas.user import UserResponse
 
 router = APIRouter(prefix="/auth", tags=["Auth"])
+logger = logging.getLogger(__name__)
 
 # Rotas públicas (não exigem token JWT)
 public_router = APIRouter()
@@ -33,11 +37,15 @@ protected_router = APIRouter()
     response_model=UserResponse,
     status_code=status.HTTP_201_CREATED,
 )
-def register(
+async def register(
     payload: RegisterRequest,
     db: Annotated[Session, Depends(get_db)],
 ) -> User:
-    """Cria um novo usuário comum com senha armazenada apenas em hash."""
+    """Cria um usuário comum e seu cliente Stripe."""
+    return await run_in_threadpool(_register, payload, db)
+
+
+def _register(payload: RegisterRequest, db: Session) -> User:
     existing_user = db.scalar(select(User).where(User.email == payload.email))
     if existing_user is not None:
         raise HTTPException(
@@ -54,13 +62,50 @@ def register(
     )
     db.add(user)
     try:
-        db.commit()
+        db.flush()
     except IntegrityError as exc:
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Já existe uma conta cadastrada com este e-mail.",
         ) from exc
+
+    try:
+        customer = stripe.Customer.create(name=user.name, email=user.email)
+    except stripe.StripeError as exc:
+        db.rollback()
+        logger.exception(
+            'event="stripe_customer_creation_failed" '
+            'message="failed to create customer"'
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Não foi possível criar o cliente na Stripe.",
+        ) from exc
+
+    customer_id = getattr(customer, "id", None)
+    if not isinstance(customer_id, str) or not customer_id:
+        db.rollback()
+        logger.error(
+            'event="stripe_customer_id_missing" '
+            'message="customer ID missing from response"'
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Não foi possível criar o cliente na Stripe.",
+        )
+
+    user.stripe_id = customer_id
+    try:
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        logger.exception(
+            'event="user_registration_commit_failed" stripe_customer_id=%r '
+            'message="failed to save user after creating Stripe customer"',
+            customer_id,
+        )
+        raise
 
     db.refresh(user)
     return user

@@ -23,9 +23,16 @@ def configure_logging(settings: Settings) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     settings: Settings = app.state.settings
-    logger.info("Starting %s [%s]", settings.APP_NAME, settings.APP_ENV)
+    logger.info(
+        'event="application_start" app_name=%r environment=%r message="starting application"',
+        settings.APP_NAME,
+        settings.APP_ENV.value,
+    )
     yield
-    logger.info("Shutting down %s", settings.APP_NAME)
+    logger.info(
+        'event="application_shutdown" app_name=%r message="shutting down application"',
+        settings.APP_NAME,
+    )
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
