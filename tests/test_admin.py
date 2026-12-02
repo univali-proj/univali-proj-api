@@ -1,0 +1,475 @@
+import os
+from collections.abc import Generator
+from unittest.mock import MagicMock
+from uuid import uuid4
+
+os.environ.setdefault("APP_ENV", "testing")
+os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
+os.environ.setdefault("SECRET_KEY", "test-secret-key-with-at-least-32-bytes")
+
+import pytest
+import stripe
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.core.config import Environment, Settings
+from app.core.database import Base, get_db
+from app.core.security import create_access_token
+from app.main import create_app
+from app.models.product import (
+    Accompaniment,
+    CakeDecoration,
+    CakeFlavor,
+    CakeSize,
+    CheckoutOrder,
+)
+from app.models.user import User, UserRole
+
+PREFIX = "/api/v1/admin"
+SECRET = "test-secret-key-with-at-least-32-bytes"
+CATALOG = [
+    ("/cake-sizes", CakeSize),
+    ("/cake-decorations", CakeDecoration),
+    ("/accompaniments", Accompaniment),
+]
+
+
+@pytest.fixture()
+def db() -> Generator[Session]:
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    with sessionmaker(bind=engine, expire_on_commit=False)() as session:
+        yield session
+    Base.metadata.drop_all(engine)
+    engine.dispose()
+
+
+@pytest.fixture()
+def settings() -> Settings:
+    return Settings(
+        APP_ENV=Environment.TESTING,
+        DATABASE_URL="sqlite:///:memory:",
+        SECRET_KEY=SECRET,
+    )
+
+
+@pytest.fixture()
+def client(db: Session, settings: Settings) -> Generator[TestClient]:
+    app = create_app(settings)
+
+    def override_db() -> Generator[Session]:
+        yield db
+
+    app.dependency_overrides[get_db] = override_db
+    with TestClient(app) as test_client:
+        yield test_client
+
+
+@pytest.fixture()
+def headers(db: Session, settings: Settings) -> dict[str, str]:
+    admin = User(
+        name="Admin", email="admin@example.com", password="hash", role=UserRole.ADMIN
+    )
+    db.add(admin)
+    db.commit()
+    return {
+        "Authorization": f"Bearer {create_access_token(admin.id, settings=settings)}"
+    }
+
+
+@pytest.fixture()
+def stripe_calls(monkeypatch: pytest.MonkeyPatch) -> dict[str, MagicMock]:
+    calls = {
+        "product_create": MagicMock(
+            side_effect=lambda **_: stripe.Product(f"prod_{uuid4().hex}")
+        ),
+        "price_create": MagicMock(
+            side_effect=lambda **_: stripe.Price(f"price_{uuid4().hex}")
+        ),
+        "product_modify": MagicMock(),
+        "price_modify": MagicMock(),
+    }
+    monkeypatch.setattr(stripe.Product, "create", calls["product_create"])
+    monkeypatch.setattr(stripe.Price, "create", calls["price_create"])
+    monkeypatch.setattr(stripe.Product, "modify", calls["product_modify"])
+    monkeypatch.setattr(stripe.Price, "modify", calls["price_modify"])
+    return calls
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", "/orders"),
+        ("GET", "/orders/count"),
+        *[("GET", path) for path, _ in CATALOG],
+        *[("POST", path) for path, _ in CATALOG],
+        *[("PUT", f"{path}/1") for path, _ in CATALOG],
+        ("GET", "/cake-flavors"),
+        ("POST", "/cake-flavors"),
+        ("PUT", "/cake-flavors/1"),
+    ],
+)
+def test_admin_endpoints_require_admin(
+    client: TestClient, db: Session, settings: Settings, method: str, path: str
+) -> None:
+    assert client.request(method, PREFIX + path).status_code == 401
+    user = User(
+        name="User", email="user@example.com", password="hash", role=UserRole.USER
+    )
+    db.add(user)
+    db.commit()
+    token = create_access_token(user.id, settings=settings)
+    assert (
+        client.request(
+            method, PREFIX + path, headers={"Authorization": f"Bearer {token}"}
+        ).status_code
+        == 403
+    )
+
+
+@pytest.mark.parametrize(("path", "model"), CATALOG)
+def test_priced_catalog_create_list_and_update(
+    client: TestClient,
+    db: Session,
+    headers: dict[str, str],
+    stripe_calls: dict[str, MagicMock],
+    path: str,
+    model: type[CakeSize] | type[CakeDecoration] | type[Accompaniment],
+) -> None:
+    name = "Chocolate"
+    initial_amount = 2500
+    response = client.post(
+        PREFIX + path, headers=headers, json={"name": name, "price": initial_amount}
+    )
+    assert response.status_code == 201
+    item = db.get(model, response.json()["id"])
+    assert item is not None
+    assert item.price is not None
+    assert item.price.amount == initial_amount
+    stripe_calls["product_create"].assert_called_once_with(name=name, active=True)
+    stripe_calls["price_create"].assert_called_once_with(
+        product=item.stripe_id, unit_amount=initial_amount, currency=item.price.currency
+    )
+    assert response.json()["price"] == initial_amount
+    original_price_id = item.price.stripe_id
+
+    listing = client.get(PREFIX + path, headers=headers)
+    assert listing.status_code == 200
+    assert listing.json()["total"] == 1
+    assert listing.json()["items"][0]["price"] == initial_amount
+
+    updated_amount = 3600
+    stripe_calls["price_create"].reset_mock()
+    updated = client.put(
+        f"{PREFIX}{path}/{item.id}",
+        headers=headers,
+        json={"price": updated_amount, "name": None, "active": None},
+    )
+    assert updated.status_code == 200
+    assert updated.json()["price"] == updated_amount
+    assert item.price.amount == updated_amount
+    assert item.price.stripe_id != original_price_id
+    stripe_calls["price_create"].assert_called_once_with(
+        product=item.stripe_id, unit_amount=updated_amount, currency=item.price.currency
+    )
+    stripe_calls["price_modify"].assert_not_called()
+    stripe_calls["product_modify"].assert_not_called()
+
+    stripe_calls["price_create"].reset_mock()
+    new_name = "Baunilha"
+    renamed = client.put(
+        f"{PREFIX}{path}/{item.id}",
+        headers=headers,
+        json={"name": new_name, "active": False, "price": None},
+    )
+    assert renamed.status_code == 200
+    assert item.name == new_name
+    assert item.active is False
+    stripe_calls["product_modify"].assert_called_once_with(
+        item.stripe_id, name=new_name, active=False
+    )
+    stripe_calls["price_create"].assert_not_called()
+    assert client.get(PREFIX + path, headers=headers).json()["total"] == 1
+
+
+def test_flavors_are_local_only(
+    client: TestClient, headers: dict[str, str], stripe_calls: dict[str, MagicMock]
+) -> None:
+    name = "Chocolate"
+    created = client.post(
+        PREFIX + "/cake-flavors", headers=headers, json={"name": name}
+    )
+    assert created.status_code == 201
+    assert created.json()["name"] == name
+    assert created.json()["price"] is None
+    item_id = created.json()["id"]
+    updated = client.put(
+        f"{PREFIX}/cake-flavors/{item_id}",
+        headers=headers,
+        json={"name": None, "active": False},
+    )
+    assert updated.status_code == 200
+    assert updated.json()["name"] == name
+    assert updated.json()["active"] is False
+    listing = client.get(PREFIX + "/cake-flavors", headers=headers)
+    assert listing.json()["items"][0]["price"] is None
+    assert all(call.call_count == 0 for call in stripe_calls.values())
+    invalid = client.post(
+        PREFIX + "/cake-flavors", headers=headers, json={"name": name, "price": 100}
+    )
+    assert invalid.status_code == 422
+
+
+@pytest.mark.parametrize("failure_point", ["product_create", "price_create"])
+def test_stripe_creation_failure_does_not_save_product(
+    client: TestClient,
+    db: Session,
+    headers: dict[str, str],
+    stripe_calls: dict[str, MagicMock],
+    failure_point: str,
+) -> None:
+    sensitive_error = "stripe-error-sentinel"
+    stripe_calls[failure_point].side_effect = stripe.APIConnectionError(sensitive_error)
+    response = client.post(
+        PREFIX + "/cake-sizes", headers=headers, json={"name": "Size", "price": 500}
+    )
+    assert response.status_code == 502
+    assert isinstance(response.json()["detail"], str)
+    assert sensitive_error not in response.json()["detail"]
+    assert db.scalar(select(CakeSize)) is None
+    if failure_point == "price_create":
+        assert stripe_calls["product_modify"].call_count == 1
+    else:
+        stripe_calls["price_create"].assert_not_called()
+
+
+def test_failed_stripe_update_preserves_local_product(
+    client: TestClient,
+    db: Session,
+    headers: dict[str, str],
+    stripe_calls: dict[str, MagicMock],
+) -> None:
+    initial_amount = 500
+    created = client.post(
+        PREFIX + "/cake-sizes",
+        headers=headers,
+        json={"name": "Size", "price": initial_amount},
+    )
+    item = db.get(CakeSize, created.json()["id"])
+    assert item is not None and item.price is not None
+    old_price_id = item.price.stripe_id
+    stripe_calls["price_create"].side_effect = stripe.APIConnectionError("failure")
+    response = client.put(
+        f"{PREFIX}/cake-sizes/{item.id}", headers=headers, json={"price": 600}
+    )
+    assert response.status_code == 502
+    assert item.price.amount == initial_amount
+    assert item.price.stripe_id == old_price_id
+    stripe_calls["product_modify"].assert_not_called()
+
+
+def test_update_failure_after_price_creation_archives_only_new_price(
+    client: TestClient,
+    db: Session,
+    headers: dict[str, str],
+    stripe_calls: dict[str, MagicMock],
+) -> None:
+    old_name = "Size"
+    initial_amount = 500
+    created = client.post(
+        PREFIX + "/cake-sizes",
+        headers=headers,
+        json={"name": old_name, "price": initial_amount},
+    )
+    item = db.get(CakeSize, created.json()["id"])
+    assert item is not None and item.price is not None
+    old_price_id = item.price.stripe_id
+    new_price = stripe.Price(f"price_{uuid4().hex}")
+    stripe_calls["price_create"].side_effect = None
+    stripe_calls["price_create"].return_value = new_price
+    stripe_calls["product_modify"].side_effect = stripe.APIConnectionError("failure")
+
+    response = client.put(
+        f"{PREFIX}/cake-sizes/{item.id}",
+        headers=headers,
+        json={"name": "New", "price": 600},
+    )
+    assert response.status_code == 502
+    assert item.name == old_name
+    assert item.price.amount == initial_amount
+    assert item.price.stripe_id == old_price_id
+    stripe_calls["price_modify"].assert_called_once_with(new_price.id, active=False)
+
+
+def test_missing_stripe_response_id_does_not_save_product(
+    client: TestClient,
+    db: Session,
+    headers: dict[str, str],
+    stripe_calls: dict[str, MagicMock],
+) -> None:
+    stripe_calls["product_create"].side_effect = None
+    stripe_calls["product_create"].return_value = stripe.Product()
+    response = client.post(
+        PREFIX + "/cake-sizes", headers=headers, json={"name": "Size", "price": 500}
+    )
+    assert response.status_code == 502
+    assert db.scalar(select(CakeSize)) is None
+    stripe_calls["price_create"].assert_not_called()
+
+
+def test_single_field_and_empty_updates(
+    client: TestClient,
+    db: Session,
+    headers: dict[str, str],
+    stripe_calls: dict[str, MagicMock],
+) -> None:
+    created = client.post(
+        PREFIX + "/cake-sizes", headers=headers, json={"name": "Size", "price": 500}
+    )
+    item = db.get(CakeSize, created.json()["id"])
+    assert item is not None
+    path = f"{PREFIX}/cake-sizes/{item.id}"
+    renamed = "Renamed"
+    assert client.put(path, headers=headers, json={"name": renamed}).status_code == 200
+    stripe_calls["product_modify"].assert_called_once_with(item.stripe_id, name=renamed)
+    stripe_calls["product_modify"].reset_mock()
+    assert client.put(path, headers=headers, json={"active": False}).status_code == 200
+    stripe_calls["product_modify"].assert_called_once_with(item.stripe_id, active=False)
+    stripe_calls["product_modify"].reset_mock()
+    stripe_calls["price_create"].reset_mock()
+    response = client.put(
+        path, headers=headers, json={"name": None, "active": None, "price": None}
+    )
+    assert response.status_code == 200
+    assert response.json()["name"] == renamed
+    assert response.json()["active"] is False
+    stripe_calls["product_modify"].assert_not_called()
+    stripe_calls["price_create"].assert_not_called()
+
+
+def test_missing_catalog_price_is_reported(
+    client: TestClient, db: Session, headers: dict[str, str]
+) -> None:
+    item = CakeSize(name="Size", stripe_id=f"prod_{uuid4().hex}")
+    db.add(item)
+    db.commit()
+    response = client.put(
+        f"{PREFIX}/cake-sizes/{item.id}", headers=headers, json={"price": 500}
+    )
+    assert response.status_code == 409
+
+
+def test_commit_failure_reports_uncertain_state_without_disabling_remote_product(
+    client: TestClient,
+    db: Session,
+    headers: dict[str, str],
+    stripe_calls: dict[str, MagicMock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(db, "commit", MagicMock(side_effect=SQLAlchemyError()))
+    response = client.post(
+        PREFIX + "/cake-sizes", headers=headers, json={"name": "Size", "price": 500}
+    )
+    assert response.status_code == 500
+    assert db.scalar(select(CakeSize)) is None
+    stripe_calls["product_modify"].assert_not_called()
+    stripe_calls["price_modify"].assert_not_called()
+
+
+def test_update_commit_failure_keeps_remote_objects_for_reconciliation(
+    client: TestClient,
+    db: Session,
+    headers: dict[str, str],
+    stripe_calls: dict[str, MagicMock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    initial_amount = 500
+    created = client.post(
+        PREFIX + "/cake-sizes",
+        headers=headers,
+        json={"name": "Size", "price": initial_amount},
+    )
+    item = db.get(CakeSize, created.json()["id"])
+    assert item is not None and item.price is not None
+    old_price_id = item.price.stripe_id
+    monkeypatch.setattr(db, "commit", MagicMock(side_effect=SQLAlchemyError()))
+    response = client.put(
+        f"{PREFIX}/cake-sizes/{item.id}", headers=headers, json={"price": 600}
+    )
+    assert response.status_code == 500
+    assert item.price.amount == initial_amount
+    assert item.price.stripe_id == old_price_id
+    stripe_calls["price_modify"].assert_not_called()
+    stripe_calls["product_modify"].assert_not_called()
+
+
+def test_paid_active_orders_and_pagination(
+    client: TestClient, db: Session, headers: dict[str, str]
+) -> None:
+    user = User(name="Customer", email="customer@example.com", password="hash")
+    size = CakeSize(name="Size", stripe_id="prod_size")
+    flavor = CakeFlavor(name="Flavor")
+    decoration = CakeDecoration(name="Decoration", stripe_id="prod_decoration")
+    accompaniment = Accompaniment(name="Accompaniment", stripe_id="prod_accompaniment")
+    orders = [
+        CheckoutOrder(
+            user=user, cake_size=size, cake_flavor=flavor, paid=paid, active=active
+        )
+        for paid, active in [(True, True), (True, True), (True, False), (False, True)]
+    ]
+    orders[1].cake_decoration = decoration
+    orders[1].accompaniment = accompaniment
+    orders[1].accompaniment_quantity = 2
+    db.add_all(orders)
+    db.commit()
+
+    count = client.get(PREFIX + "/orders/count", headers=headers)
+    assert count.status_code == 200
+    assert count.json()["count"] == 2
+    first = client.get(PREFIX + "/orders", headers=headers, params={"page_size": 1})
+    second = client.get(
+        PREFIX + "/orders", headers=headers, params={"page_size": 1, "page": 2}
+    )
+    assert first.status_code == second.status_code == 200
+    assert first.json()["total"] == second.json()["total"] == count.json()["count"]
+    assert first.json()["items"][0]["id"] == orders[1].id
+    assert second.json()["items"][0]["id"] == orders[0].id
+    assert first.json()["items"][0]["user"]["id"] == user.id
+    assert first.json()["items"][0]["cake_flavor"]["id"] == flavor.id
+    assert first.json()["items"][0]["cake_decoration"]["id"] == decoration.id
+    assert first.json()["items"][0]["accompaniment"]["id"] == accompaniment.id
+    assert first.json()["items"][0]["accompaniment_quantity"] == 2
+    assert second.json()["items"][0]["cake_decoration"] is None
+    assert second.json()["items"][0]["accompaniment"] is None
+
+
+def test_catalog_pagination_and_validation(
+    client: TestClient, db: Session, headers: dict[str, str]
+) -> None:
+    db.add_all([CakeFlavor(name=f"Flavor {index}") for index in range(3)])
+    db.commit()
+    response = client.get(
+        PREFIX + "/cake-flavors", headers=headers, params={"page": 2, "page_size": 2}
+    )
+    assert response.status_code == 200
+    assert response.json()["total"] == 3
+    assert len(response.json()["items"]) == 1
+    assert (
+        client.get(
+            PREFIX + "/cake-flavors", headers=headers, params={"page_size": 101}
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            PREFIX + "/cake-sizes", headers=headers, json={"name": "Size", "price": -1}
+        ).status_code
+        == 422
+    )
