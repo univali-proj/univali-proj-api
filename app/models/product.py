@@ -8,6 +8,7 @@ from sqlalchemy import (
     ForeignKey,
     Integer,
     String,
+    Text,
     false,
     true,
 )
@@ -119,6 +120,10 @@ class CheckoutOrder(Base):
             "AND accompaniment_quantity > 0)",
             name="accompaniment_quantity",
         ),
+        CheckConstraint(
+            "NOT delivery OR address IS NOT NULL",
+            name="delivery_address",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -136,6 +141,10 @@ class CheckoutOrder(Base):
         ForeignKey("accompaniments.id")
     )
     accompaniment_quantity: Mapped[int | None] = mapped_column(Integer)
+    delivery: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
+    address: Mapped[str | None] = mapped_column(Text)
     stripe_id: Mapped[str | None] = mapped_column(String(255), unique=True)
     paid: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=false()

@@ -427,6 +427,9 @@ def test_paid_active_orders_and_pagination(
     orders[1].cake_decoration = decoration
     orders[1].accompaniment = accompaniment
     orders[1].accompaniment_quantity = 2
+    delivery_address = "Rua de teste, 123"
+    orders[1].delivery = True
+    orders[1].address = delivery_address
     db.add_all(orders)
     db.commit()
 
@@ -448,6 +451,10 @@ def test_paid_active_orders_and_pagination(
     assert first.json()["items"][0]["accompaniment_quantity"] == 2
     assert second.json()["items"][0]["cake_decoration"] is None
     assert second.json()["items"][0]["accompaniment"] is None
+    assert first.json()["items"][0]["delivery"] is True
+    assert first.json()["items"][0]["address"] == delivery_address
+    assert second.json()["items"][0]["delivery"] is False
+    assert second.json()["items"][0]["address"] is None
 
 
 def test_catalog_pagination_and_validation(

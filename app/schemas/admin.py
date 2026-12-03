@@ -78,6 +78,8 @@ class AdminOrder(BaseModel):
     cake_decoration: OrderSelection | None
     accompaniment: OrderSelection | None
     accompaniment_quantity: int | None
+    delivery: bool
+    address: str | None
     paid: bool
     active: bool
 

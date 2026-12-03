@@ -12,7 +12,7 @@ from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.config import Config
 from alembic.migration import MigrationContext
-from sqlalchemy import create_engine, event, inspect
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.engine import URL, Engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -149,6 +149,41 @@ def test_order_requires_existing_user(db: Session) -> None:
     db.rollback()
 
 
+@pytest.mark.parametrize(
+    ("delivery", "address"),
+    [(False, None), (False, "Rua de teste, 123"), (True, "Rua de teste, 123")],
+)
+def test_order_delivery_and_pickup_can_be_persisted(
+    db: Session, delivery: bool, address: str | None
+) -> None:
+    order = CheckoutOrder(
+        user=User(name="Customer", email="customer@example.com", password="hash"),
+        cake_size=CakeSize(name="Size", stripe_id="prod_size"),
+        cake_flavor=CakeFlavor(name="Flavor"),
+        delivery=delivery,
+        address=address,
+    )
+    db.add(order)
+    db.commit()
+    db.expire(order)
+    assert order.delivery is delivery
+    assert order.address == address
+
+
+def test_order_delivery_requires_address(db: Session) -> None:
+    order = CheckoutOrder(
+        user=User(name="Customer", email="customer@example.com", password="hash"),
+        cake_size=CakeSize(name="Size", stripe_id="prod_size"),
+        cake_flavor=CakeFlavor(name="Flavor"),
+        delivery=True,
+        address=None,
+    )
+    db.add(order)
+    with pytest.raises(IntegrityError):
+        db.flush()
+    db.rollback()
+
+
 def test_session_attempt_ids_are_unique(db: Session) -> None:
     order = CheckoutOrder(
         user=User(name="Customer", email="customer@example.com", password="hash"),
@@ -202,6 +237,41 @@ def test_migration_matches_models_and_preserves_users_on_downgrade(
     engine: Engine = create_engine(database_url)
     config = Config("alembic.ini")
     try:
+        command.upgrade(config, "c56e83bde314")
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO cake_sizes (id, name, stripe_id) "
+                    "VALUES (1, 'Size', 'prod_size')"
+                )
+            )
+            connection.execute(
+                text("INSERT INTO cake_flavors (id, name) VALUES (1, 'Flavor')")
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO checkout_orders "
+                    "(id, user_id, cake_size_id, cake_flavor_id) "
+                    "VALUES (1, 0, 1, 1)"
+                )
+            )
+        command.upgrade(config, "head")
+        with Session(engine) as session:
+            existing_order = session.get(CheckoutOrder, 1)
+            assert existing_order is not None
+            assert existing_order.delivery is False
+            assert existing_order.address is None
+        command.downgrade(config, "c56e83bde314")
+        with engine.connect() as connection:
+            assert connection.execute(
+                text("SELECT COUNT(*) FROM checkout_orders WHERE id = 1")
+            ).scalar_one() == 1
+        columns = {
+            column["name"]
+            for column in inspect(engine).get_columns("checkout_orders")
+        }
+        assert "delivery" not in columns
+        assert "address" not in columns
         command.upgrade(config, "head")
         with engine.connect() as connection:
             differences = compare_metadata(
