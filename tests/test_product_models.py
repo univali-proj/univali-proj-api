@@ -28,6 +28,7 @@ from app.models.product import (
     CakeSize,
     CheckoutOrder,
     CheckoutSessionAttempt,
+    CheckoutSessionReservation,
     Price,
 )
 from app.models.user import User
@@ -323,6 +324,22 @@ def test_migration_matches_models_and_preserves_users_on_downgrade(
             assert not differences
         with Session(engine) as session:
             assert session.get(User, 0) is not None
+            session.add(
+                CheckoutSessionReservation(
+                    order_id=1,
+                    idempotency_key="pending",
+                    parameters={},
+                    created_at=datetime.now(UTC),
+                )
+            )
+            session.commit()
+        with pytest.raises(RuntimeError):
+            command.downgrade(config, "1ab3d80c3869")
+        with Session(engine) as session:
+            reservation = session.get(CheckoutSessionReservation, 1)
+            assert reservation is not None
+            session.delete(reservation)
+            session.commit()
         command.downgrade(config, "b45d72acd203")
         remaining_tables = set(inspect(engine).get_table_names())
         assert User.__tablename__ in remaining_tables

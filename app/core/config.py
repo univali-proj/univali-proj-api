@@ -59,6 +59,7 @@ class Settings(BaseSettings):
     ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(default=60, gt=0)
     STRIPE_SECRET_KEY: str | None = None
     STRIPE_WEBHOOK_SECRET: SecretStr | None = None
+    FRONTEND_URL: str | None = None
     ADMIN_EMAIL: str | None = None
     ADMIN_PASSWORD: SecretStr | None = None
 

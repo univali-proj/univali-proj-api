@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session, joinedload
 from sqlalchemy.sql import ColumnElement
 
 from app.core.database import get_db
+from app.core.pagination import PageNumber, PageSize
 from app.core.routing import ApiRoute
 from app.core.security import require_admin
 from app.models.finance_record import FinanceRecord
@@ -34,43 +35,18 @@ from app.schemas.admin import (
 from app.schemas.checkout_order import OrderStatus
 from app.schemas.finance_record import FinanceRecordResponse, RefundRequest
 from app.services.admin_catalog import create_product, update_product
+from app.services.catalog import catalog_page
 from app.services.checkout_orders import cancel_order, conclude_order
 from app.services.finance_records import finance_record_filters, record_refund
 from app.services.finance_report import render_finance_report
 
 DB = Annotated[Session, Depends(get_db)]
-PageNumber = Annotated[int, Query(ge=1, le=1_000_000)]
-PageSize = Annotated[int, Query(ge=1, le=100)]
-
-
 router = APIRouter(
     prefix="/admin",
     tags=["Admin"],
     dependencies=[Depends(require_admin)],
     route_class=ApiRoute,
 )
-
-
-def _catalog_page[CatalogT: (CakeSize, CakeFlavor, CakeDecoration, Accompaniment)](
-    db: Session, model: type[CatalogT], page: int, page_size: int
-) -> Page[CatalogItem]:
-    total = db.scalar(select(func.count()).select_from(model)) or 0
-    query = (
-        select(model).order_by(model.id).offset((page - 1) * page_size).limit(page_size)
-    )
-    if model is CakeSize:
-        query = query.options(joinedload(CakeSize.price))
-    elif model is CakeDecoration:
-        query = query.options(joinedload(CakeDecoration.price))
-    elif model is Accompaniment:
-        query = query.options(joinedload(Accompaniment.price))
-    items = db.scalars(query).all()
-    return Page[CatalogItem](
-        items=[CatalogItem.model_validate(item) for item in items],
-        total=total,
-        page=page,
-        page_size=page_size,
-    )
 
 
 @router.get("/orders/count", response_model=OrderCount)
@@ -224,28 +200,28 @@ def refund_admin_order(order_id: int, payload: RefundRequest, db: DB) -> Finance
 def list_sizes(
     db: DB, page: PageNumber = 1, page_size: PageSize = 20
 ) -> Page[CatalogItem]:
-    return _catalog_page(db, CakeSize, page, page_size)
+    return catalog_page(db, CakeSize, page, page_size)
 
 
 @router.get("/cake-flavors", response_model=Page[CatalogItem])
 def list_flavors(
     db: DB, page: PageNumber = 1, page_size: PageSize = 20
 ) -> Page[CatalogItem]:
-    return _catalog_page(db, CakeFlavor, page, page_size)
+    return catalog_page(db, CakeFlavor, page, page_size)
 
 
 @router.get("/cake-decorations", response_model=Page[CatalogItem])
 def list_decorations(
     db: DB, page: PageNumber = 1, page_size: PageSize = 20
 ) -> Page[CatalogItem]:
-    return _catalog_page(db, CakeDecoration, page, page_size)
+    return catalog_page(db, CakeDecoration, page, page_size)
 
 
 @router.get("/accompaniments", response_model=Page[CatalogItem])
 def list_accompaniments(
     db: DB, page: PageNumber = 1, page_size: PageSize = 20
 ) -> Page[CatalogItem]:
-    return _catalog_page(db, Accompaniment, page, page_size)
+    return catalog_page(db, Accompaniment, page, page_size)
 
 
 @router.post(

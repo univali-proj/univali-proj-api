@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from sqlalchemy import (
@@ -10,6 +10,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Integer,
+    JSON,
     String,
     Text,
     Uuid,
@@ -180,3 +181,18 @@ class CheckoutSessionAttempt(Base):
     )
     stripe_id: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
     order: Mapped[CheckoutOrder] = relationship(back_populates="session_attempts")
+
+
+class CheckoutSessionReservation(Base):
+    __tablename__ = "checkout_session_reservations"
+
+    order_id: Mapped[int] = mapped_column(
+        ForeignKey("checkout_orders.id"), primary_key=True
+    )
+    idempotency_key: Mapped[str] = mapped_column(
+        String(255), unique=True, nullable=False
+    )
+    parameters: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
