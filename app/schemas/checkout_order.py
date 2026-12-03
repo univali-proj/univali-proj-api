@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
@@ -7,6 +8,7 @@ class OrderStatus(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
+    uuid: UUID | None
     paid: bool
     paid_at: datetime | None
     cancelled_at: datetime | None

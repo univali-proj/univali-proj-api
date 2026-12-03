@@ -156,6 +156,9 @@ def test_paid_event_updates_order_and_is_idempotent(
     db.refresh(order)
     assert order.paid is True
     assert order.active is True
+    first_uuid = order.uuid
+    assert first_uuid is not None
+    assert first_uuid.version == 4
     assert order.paid_at is not None
     first_time = order.paid_at.replace(tzinfo=UTC)
     assert before <= first_time <= after
@@ -175,6 +178,7 @@ def test_paid_event_updates_order_and_is_idempotent(
     db.refresh(order)
     assert order.paid_at is not None
     assert order.paid_at.replace(tzinfo=UTC) == first_time
+    assert order.uuid == first_uuid
     assert db.scalar(select(func.count()).select_from(StripeEvent)) == 2
 
 
@@ -187,6 +191,7 @@ def test_pending_completion_then_async_success(
     db.refresh(order)
     assert order.paid is False
     assert order.paid_at is None
+    assert order.uuid is None
     success = _event(
         order.stripe_id, event_type="checkout.session.async_payment_succeeded"
     )
@@ -199,6 +204,7 @@ def test_pending_completion_then_async_success(
     db.refresh(order)
     assert order.paid is True
     assert order.paid_at is not None
+    assert order.uuid is not None
     assert db.scalar(select(func.count()).select_from(StripeEvent)) == 3
 
 
@@ -236,6 +242,7 @@ def test_nonpaid_events_do_not_mark_order_paid(
     db.refresh(order)
     assert order.paid is False
     assert order.paid_at is None
+    assert order.uuid is None
 
 
 def test_malformed_checkout_event_can_be_retried(
@@ -304,10 +311,45 @@ def test_commit_failure_rolls_back_receipt_and_payment(
     db.refresh(order)
     assert order.paid is False
     assert order.paid_at is None
+    assert order.uuid is None
     assert _send(client, event).status_code == 200
     db.refresh(order)
     assert order.paid is True
     assert order.paid_at is not None
+    assert order.uuid is not None
+
+
+def test_uuid_collision_rolls_back_payment_and_can_be_retried(
+    client: TestClient,
+    db: Session,
+    order: CheckoutOrder,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    colliding_uuid = uuid4()
+    other = CheckoutOrder(
+        user=order.user,
+        cake_size=order.cake_size,
+        cake_flavor=order.cake_flavor,
+        paid=True,
+        uuid=colliding_uuid,
+    )
+    db.add(other)
+    db.commit()
+    assert order.stripe_id is not None
+    event = _event(order.stripe_id)
+    with monkeypatch.context() as patch:
+        patch.setattr("app.services.stripe_webhook.uuid4", lambda: colliding_uuid)
+        assert _send(client, event).status_code == 500
+    db.refresh(order)
+    assert order.paid is False
+    assert order.paid_at is None
+    assert order.uuid is None
+    assert db.get(StripeEvent, event["id"]) is None
+    assert _send(client, event).status_code == 200
+    db.refresh(order)
+    assert order.paid is True
+    assert order.uuid is not None
+    assert order.uuid != colliding_uuid
 
 
 @pytest.mark.parametrize(

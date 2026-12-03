@@ -252,8 +252,8 @@ def test_migration_matches_models_and_preserves_users_on_downgrade(
             connection.execute(
                 text(
                     "INSERT INTO checkout_orders "
-                    "(id, user_id, cake_size_id, cake_flavor_id) "
-                    "VALUES (1, 0, 1, 1)"
+                    "(id, user_id, cake_size_id, cake_flavor_id, paid) "
+                    "VALUES (1, 0, 1, 1, 0), (2, 0, 1, 1, 1), (3, 0, 1, 1, 1)"
                 )
             )
         command.upgrade(config, "head")
@@ -264,6 +264,19 @@ def test_migration_matches_models_and_preserves_users_on_downgrade(
             assert existing_order.address is None
             assert existing_order.paid_at is None
             assert existing_order.cancelled_at is None
+            assert existing_order.uuid is None
+            paid_orders = [session.get(CheckoutOrder, order_id) for order_id in (2, 3)]
+            backfilled_uuids = set()
+            for paid_order in paid_orders:
+                assert paid_order is not None
+                assert paid_order.paid is True
+                order_uuid = paid_order.uuid
+                assert order_uuid is not None
+                assert order_uuid.version == 4
+                backfilled_uuids.add(order_uuid)
+                assert paid_order.paid_at is None
+                assert paid_order.cancelled_at is None
+            assert len(backfilled_uuids) == 2
             existing_order.paid = True
             existing_order.paid_at = datetime.now(UTC)
             existing_order.cancelled_at = datetime.now(UTC)
@@ -274,6 +287,7 @@ def test_migration_matches_models_and_preserves_users_on_downgrade(
         }
         assert "paid_at" not in timestamp_columns
         assert "cancelled_at" not in timestamp_columns
+        assert "uuid" not in timestamp_columns
         with engine.connect() as connection:
             assert connection.execute(
                 text("SELECT paid FROM checkout_orders WHERE id = 1")
@@ -285,6 +299,7 @@ def test_migration_matches_models_and_preserves_users_on_downgrade(
             assert migrated_order.paid is True
             assert migrated_order.paid_at is None
             assert migrated_order.cancelled_at is None
+            assert migrated_order.uuid is not None
         command.downgrade(config, "c56e83bde314")
         with engine.connect() as connection:
             assert (

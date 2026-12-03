@@ -2,7 +2,7 @@ import os
 from collections.abc import Generator
 from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 os.environ.setdefault("APP_ENV", "testing")
 os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
@@ -484,6 +484,63 @@ def test_catalog_pagination_and_validation(
     )
 
 
+def test_order_uuid_filter_matches_exactly_and_preserves_paid_active_filter(
+    client: TestClient, db: Session, headers: dict[str, str]
+) -> None:
+    user = User(name="Customer", email="customer@example.com", password="hash")
+    size = CakeSize(name="Size", stripe_id=f"prod_{uuid4().hex}")
+    flavor = CakeFlavor(name="Flavor")
+    orders = [
+        CheckoutOrder(
+            user=user,
+            cake_size=size,
+            cake_flavor=flavor,
+            paid=paid,
+            active=active,
+            uuid=uuid4(),
+        )
+        for paid, active in [(True, True), (True, True), (True, False), (False, True)]
+    ]
+    db.add_all(orders)
+    db.commit()
+    target_uuid = orders[0].uuid
+    assert target_uuid is not None
+    response = client.get(
+        PREFIX + "/orders",
+        headers=headers,
+        params={"filter": str(target_uuid).upper(), "page_size": 1},
+    )
+    assert response.status_code == 200
+    result = response.json()
+    assert result["total"] == 1
+    assert len(result["items"]) == 1
+    assert result["items"][0]["id"] == orders[0].id
+    assert UUID(result["items"][0]["uuid"]) == target_uuid
+    second_page = client.get(
+        PREFIX + "/orders",
+        headers=headers,
+        params={"filter": str(target_uuid), "page": 2, "page_size": 1},
+    ).json()
+    assert second_page["total"] == 1
+    assert not second_page["items"]
+    for unmatched_uuid in [uuid4(), orders[2].uuid, orders[3].uuid]:
+        unmatched = client.get(
+            PREFIX + "/orders", headers=headers, params={"filter": str(unmatched_uuid)}
+        )
+        assert unmatched.status_code == 200
+        assert unmatched.json()["total"] == 0
+        assert not unmatched.json()["items"]
+    for invalid_filter in ["", "not-a-uuid"]:
+        assert (
+            client.get(
+                PREFIX + "/orders", headers=headers, params={"filter": invalid_filter}
+            ).status_code
+            == 422
+        )
+    assert client.get(PREFIX + "/orders", headers=headers).json()["total"] == 2
+    assert client.get(PREFIX + "/orders/count", headers=headers).json()["count"] == 2
+
+
 @pytest.fixture()
 def cancellable_order(db: Session) -> CheckoutOrder:
     order = CheckoutOrder(
@@ -516,6 +573,8 @@ def test_cancellation_records_utc_time_without_changing_payment_or_activity(
     order.paid = paid
     order.paid_at = payment_time
     order.active = active
+    order_uuid = uuid4() if paid else None
+    order.uuid = order_uuid
     db.commit()
     owner_token = create_access_token(order.user_id, settings=settings)
     owner_headers = {"Authorization": f"Bearer {owner_token}"}
@@ -533,6 +592,10 @@ def test_cancellation_records_utc_time_without_changing_payment_or_activity(
     assert before <= first_time <= after
     assert response.json()["paid"] is paid
     assert response.json()["active"] is active
+    if order_uuid is None:
+        assert response.json()["uuid"] is None
+    else:
+        assert UUID(response.json()["uuid"]) == order_uuid
 
     clock = MagicMock()
     clock.now.return_value = after + timedelta(hours=1)
@@ -543,6 +606,10 @@ def test_cancellation_records_utc_time_without_changing_payment_or_activity(
     repeated = client.post(second_path, headers=second_headers)
     assert repeated.status_code == 200
     assert datetime.fromisoformat(repeated.json()["cancelled_at"]) == first_time
+    if order_uuid is None:
+        assert repeated.json()["uuid"] is None
+    else:
+        assert UUID(repeated.json()["uuid"]) == order_uuid
     with Session(db.get_bind()) as persisted_db:
         persisted = persisted_db.get(CheckoutOrder, order.id)
         assert persisted is not None
@@ -550,6 +617,7 @@ def test_cancellation_records_utc_time_without_changing_payment_or_activity(
         assert persisted.cancelled_at.replace(tzinfo=UTC) == first_time
         assert persisted.paid is paid
         assert persisted.active is active
+        assert persisted.uuid == order_uuid
         if payment_time is None:
             assert persisted.paid_at is None
         else:

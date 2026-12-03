@@ -1,10 +1,12 @@
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.sql import ColumnElement
 
 from app.core.database import get_db
 from app.core.routing import ApiRoute
@@ -77,9 +79,19 @@ def paid_order_count(db: DB) -> OrderCount:
 
 @router.get("/orders", response_model=Page[AdminOrder])
 def paid_orders(
-    db: DB, page: PageNumber = 1, page_size: PageSize = 20
+    db: DB,
+    page: PageNumber = 1,
+    page_size: PageSize = 20,
+    order_uuid: Annotated[
+        UUID | None, Query(alias="filter", description="UUID exato do pedido.")
+    ] = None,
 ) -> Page[AdminOrder]:
-    filters = (CheckoutOrder.paid.is_(True), CheckoutOrder.active.is_(True))
+    filters: list[ColumnElement[bool]] = [
+        CheckoutOrder.paid.is_(True),
+        CheckoutOrder.active.is_(True),
+    ]
+    if order_uuid is not None:
+        filters.append(CheckoutOrder.uuid == order_uuid)
     total = (
         db.scalar(select(func.count()).select_from(CheckoutOrder).where(*filters)) or 0
     )

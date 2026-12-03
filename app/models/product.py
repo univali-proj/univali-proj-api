@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import TYPE_CHECKING
+from uuid import UUID
 
 from sqlalchemy import (
     Boolean,
@@ -11,6 +12,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    Uuid,
     false,
     true,
 )
@@ -130,6 +132,7 @@ class CheckoutOrder(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
+    uuid: Mapped[UUID | None] = mapped_column(Uuid, unique=True)
     cake_size_id: Mapped[int] = mapped_column(
         ForeignKey("cake_sizes.id"), nullable=False
     )

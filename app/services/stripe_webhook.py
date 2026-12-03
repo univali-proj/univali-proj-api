@@ -1,6 +1,7 @@
 import logging
 from collections.abc import Callable
 from datetime import UTC, datetime
+from uuid import uuid4
 
 from fastapi import HTTPException, status
 from pydantic import ValidationError
@@ -67,6 +68,8 @@ def _checkout_fulfill(event: WebhookEvent, db: Session) -> None:
     orders[0].paid = True
     if orders[0].paid_at is None:
         orders[0].paid_at = datetime.now(UTC)
+    if orders[0].uuid is None:
+        orders[0].uuid = uuid4()
 
 
 EVENT_HANDLERS: dict[str, Callable[[WebhookEvent, Session], None]] = {

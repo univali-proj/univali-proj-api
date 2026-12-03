@@ -119,6 +119,23 @@ atual em UTC na mesma transação. Reentregas e outros eventos de sucesso não
 sobrescrevem essa data. `paid_at` e `cancelled_at` são campos anuláveis; a migração
 não inventa datas históricas para pedidos existentes.
 
+O primeiro evento que confirma pagamento também atribui um UUID aleatório v4
+ao pedido, na mesma transação. O campo `uuid` tem uma restrição de unicidade e
+não muda em reentregas ou eventos posteriores. A migração atribui UUIDs aos
+pedidos já pagos; pedidos não pagos permanecem com `uuid=null` até o pagamento.
+As respostas de pedidos, incluindo cancelamento, expõem `uuid` como uma string
+UUID ou `null`.
+
+`GET /api/v1/admin/orders` aceita `filter=<uuid>` opcional para buscar um UUID
+exato, mantendo os filtros de pedidos pagos e ativos e a paginação. `total`
+reflete essa busca; a rota `/orders/count` continua sendo a contagem global de
+pedidos pagos e ativos. UUIDs inexistentes retornam uma lista vazia; filtros
+inválidos retornam `422`. Não existe ainda uma rota GET de pedidos do cliente.
+
+O UUID dificulta adivinhar referências, mas não substitui autenticação nem
+verificação de propriedade. Um futuro reembolso deverá validar que o usuário
+autenticado é dono do pedido; conhecer o UUID não autoriza o reembolso.
+
 ### Cancelamento de pedidos
 
 - `POST /api/v1/orders/{order_id}/cancel`: exige usuário autenticado e ativo,
@@ -126,7 +143,7 @@ não inventa datas históricas para pedidos existentes.
 - `POST /api/v1/admin/orders/{order_id}/cancel`: exige administrador ativo e
   permite cancelar pedidos de qualquer usuário.
 
-Não envie corpo na requisição. Ambas as rotas retornam `200` com `id`, `paid`,
+Não envie corpo na requisição. Ambas as rotas retornam `200` com `id`, `uuid`, `paid`,
 `paid_at`, `cancelled_at` e `active`. As datas são ISO 8601 em UTC ou `null`.
 O primeiro cancelamento grava a data/hora atual em `cancelled_at`; chamadas
 repetidas preservam a data original.
