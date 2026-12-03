@@ -864,6 +864,7 @@ def test_finance_records_paginate_payments_and_refunds_including_concluded_order
     assert not beyond.json()["items"]
     assert [item["id"] for item in default.json()["items"]] == expected_ids
     assert sum(item["refund"] for item in default.json()["items"]) == 1
+    assert all(item["checkout_order_uuid"] is None for item in default.json()["items"])
 
 
 @pytest.mark.parametrize(
@@ -875,6 +876,113 @@ def test_finance_records_reject_invalid_pagination(
 ) -> None:
     response = client.get(PREFIX + "/finance-records", headers=headers, params=params)
     assert response.status_code == 422
+
+
+def test_finance_record_filters_use_order_payment_date_and_uuid(
+    client: TestClient,
+    db: Session,
+    headers: dict[str, str],
+    cancellable_order: CheckoutOrder,
+    recorded_payment: FinanceRecord,
+) -> None:
+    target_uuid = uuid4()
+    cancellable_order.uuid = target_uuid
+    cancellable_order.paid_at = datetime(2026, 12, 1, tzinfo=UTC)
+    cancellable_order.active = False
+    timestamps = [
+        datetime(2026, 11, 30, 23, 59, 59, 999999, tzinfo=UTC),
+        datetime(2026, 12, 3, 23, 59, 59, 999999, tzinfo=UTC),
+        datetime(2026, 12, 4, tzinfo=UTC),
+        None,
+    ]
+    other_orders = [
+        CheckoutOrder(
+            user=cancellable_order.user,
+            cake_size=cancellable_order.cake_size,
+            cake_flavor=cancellable_order.cake_flavor,
+            paid=True,
+            paid_at=timestamp,
+            uuid=uuid4(),
+        )
+        for timestamp in timestamps
+    ]
+    db.add_all(other_orders)
+    db.flush()
+    other_payments = [
+        FinanceRecord(
+            checkout_order_id=order.id,
+            amount=100,
+            stripe_session_id=f"cs_{uuid4().hex}",
+        )
+        for order in other_orders
+    ]
+    refund = FinanceRecord(
+        checkout_order_id=cancellable_order.id, amount=100, refund=True
+    )
+    db.add_all([*other_payments, refund])
+    db.commit()
+    path = PREFIX + "/finance-records"
+
+    unfiltered = client.get(path, headers=headers).json()
+    assert unfiltered["total"] == 6
+    target_items = [
+        item
+        for item in unfiltered["items"]
+        if item["checkout_order_id"] == cancellable_order.id
+    ]
+    assert {item["id"] for item in target_items} == {recorded_payment.id, refund.id}
+    assert all(
+        UUID(item["checkout_order_uuid"]) == target_uuid for item in target_items
+    )
+
+    within = client.get(
+        path, headers=headers, params={"from": "2026-12-01", "to": "2026-12-03"}
+    ).json()
+    expected = {recorded_payment.id, refund.id, other_payments[1].id}
+    assert within["total"] == len(expected)
+    assert {item["id"] for item in within["items"]} == expected
+
+    after = client.get(path, headers=headers, params={"from": "2026-12-04"}).json()
+    assert {item["id"] for item in after["items"]} == {other_payments[2].id}
+    before = client.get(path, headers=headers, params={"to": "2026-11-30"}).json()
+    assert {item["id"] for item in before["items"]} == {other_payments[0].id}
+
+    filtered = client.get(
+        path,
+        headers=headers,
+        params={
+            "from": "2026-12-01",
+            "to": "2026-12-03",
+            "filter": str(target_uuid).upper(),
+            "page_size": 1,
+        },
+    ).json()
+    assert filtered["total"] == 2
+    assert len(filtered["items"]) == 1
+    assert UUID(filtered["items"][0]["checkout_order_uuid"]) == target_uuid
+    missing = client.get(path, headers=headers, params={"filter": str(uuid4())}).json()
+    assert missing["total"] == 0
+    assert not missing["items"]
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"from": "invalid"},
+        {"to": "2026-02-30"},
+        {"filter": "invalid"},
+        {"from": "2026-12-04", "to": "2026-12-03"},
+    ],
+)
+def test_finance_records_reject_invalid_filters(
+    client: TestClient, headers: dict[str, str], params: dict[str, str]
+) -> None:
+    assert (
+        client.get(
+            PREFIX + "/finance-records", headers=headers, params=params
+        ).status_code
+        == 422
+    )
 
 
 @pytest.mark.parametrize("full_refund", [False, True])
@@ -927,6 +1035,7 @@ def test_refund_records_one_reimbursement_without_modifying_order_or_payment(
     assert stored_payment_time is not None
     assert stored_payment_time.replace(tzinfo=UTC) == payment_time
     assert order.uuid == order_uuid
+    assert UUID(response.json()["checkout_order_uuid"]) == order_uuid
     db.refresh(recorded_payment)
     assert recorded_payment.refund is False
     assert recorded_payment.amount == original_amount

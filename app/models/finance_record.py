@@ -8,9 +8,10 @@ from sqlalchemy import (
     UniqueConstraint,
     false,
 )
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
+from app.models.product import CheckoutOrder
 
 
 class FinanceRecord(Base):
@@ -37,3 +38,4 @@ class FinanceRecord(Base):
         Boolean, nullable=False, default=False, server_default=false()
     )
     stripe_session_id: Mapped[str | None] = mapped_column(String(255), unique=True)
+    order: Mapped[CheckoutOrder] = relationship()

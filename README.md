@@ -193,7 +193,8 @@ preenchido e um registro financeiro de pagamento.
 
 A ação somente registra um reembolso já realizado externamente; não chama a
 Stripe nem altera `paid`, `paid_at`, `active`, `cancelled_at` ou o UUID do pedido.
-Retorna `201` com `id`, `checkout_order_id`, `amount` e `refund=true`.
+Retorna `201` com `id`, `checkout_order_id`, `checkout_order_uuid`, `amount` e
+`refund=true`. O UUID é obtido do pedido e pode ser `null` em registros legados.
 Só é permitido um reembolso por pedido, mesmo parcial: novas tentativas
 retornam `409`, inclusive se repetirem o valor original.
 
@@ -201,8 +202,17 @@ retornam `409`, inclusive se repetirem o valor original.
 e reembolsos por ID decrescente, incluindo pedidos cancelados ou concluídos.
 Aceita `page` (padrão `1`, de `1` a `1000000`) e `page_size` (padrão `20`, de
 `1` a `100`). Retorna `items`, `total`, `page` e `page_size`; cada item contém
-`id`, `checkout_order_id`, `amount` e `refund`, sem o ID interno da sessão Stripe.
-`total` conta todos os registros financeiros, não apenas a página atual.
+`id`, `checkout_order_id`, `checkout_order_uuid`, `amount` e `refund`, sem o ID
+interno da sessão Stripe. O UUID vem do pedido e pode ser `null`.
+`total` conta todos os registros que correspondem aos filtros, não apenas a
+página atual.
+
+Os filtros opcionais `from` e `to` recebem datas `YYYY-MM-DD` inclusivas em UTC
+e usam o `paid_at` do pedido tanto para pagamentos quanto para reembolsos, não
+a data do reembolso. Pedidos sem `paid_at` aparecem sem filtro de data, mas são
+excluídos quando um dos limites é informado. A data inicial posterior à final
+retorna `422`. `filter` recebe o UUID exato do pedido. Os filtros podem ser
+combinados; sem eles, todos os registros são listados.
 
 Não existem rotas genéricas de criação, edição ou exclusão de
 registros financeiros. A migração cria a tabela sem inventar registros para

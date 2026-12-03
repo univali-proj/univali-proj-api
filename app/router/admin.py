@@ -1,3 +1,4 @@
+from datetime import UTC, date, datetime, time
 from typing import Annotated
 from uuid import UUID
 
@@ -87,11 +88,43 @@ def paid_order_count(db: DB) -> OrderCount:
     description="Lista pagamentos e reembolsos, incluindo pedidos cancelados ou concluídos.",
 )
 def list_finance_records(
-    db: DB, page: PageNumber = 1, page_size: PageSize = 20
+    db: DB,
+    page: PageNumber = 1,
+    page_size: PageSize = 20,
+    date_from: Annotated[date | None, Query(alias="from")] = None,
+    date_to: Annotated[date | None, Query(alias="to")] = None,
+    order_uuid: Annotated[UUID | None, Query(alias="filter")] = None,
 ) -> Page[FinanceRecordResponse]:
-    total = db.scalar(select(func.count()).select_from(FinanceRecord)) or 0
+    if date_from is not None and date_to is not None and date_from > date_to:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="A data inicial não pode ser posterior à data final.",
+        )
+    filters: list[ColumnElement[bool]] = []
+    if date_from is not None:
+        filters.append(
+            CheckoutOrder.paid_at >= datetime.combine(date_from, time.min, tzinfo=UTC)
+        )
+    if date_to is not None:
+        filters.append(
+            CheckoutOrder.paid_at <= datetime.combine(date_to, time.max, tzinfo=UTC)
+        )
+    if order_uuid is not None:
+        filters.append(CheckoutOrder.uuid == order_uuid)
+    total = (
+        db.scalar(
+            select(func.count())
+            .select_from(FinanceRecord)
+            .join(FinanceRecord.order)
+            .where(*filters)
+        )
+        or 0
+    )
     records = db.scalars(
         select(FinanceRecord)
+        .join(FinanceRecord.order)
+        .options(joinedload(FinanceRecord.order))
+        .where(*filters)
         .order_by(FinanceRecord.id.desc())
         .offset((page - 1) * page_size)
         .limit(page_size)
