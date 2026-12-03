@@ -232,6 +232,25 @@ pagamentos antigos. Pedidos já pagos sem registro financeiro não podem receber
 um registro de reembolso por esta ação. Aplique `alembic upgrade head` antes
 de processar novos pagamentos.
 
+## Consulta de checkout do cliente
+
+As rotas `GET /api/v1/cake-sizes`, `/cake-flavors`, `/cake-decorations` e
+`/accompaniments` exigem usuário ativo autenticado e retornam somente itens
+ativos, ordenados por ID crescente. Cada item contém `id`, `name`, `active` e
+`price` em centavos BRL; para sabores, ou quando não existe preço local, o
+preço é `null`. A listagem não garante que um item tenha preço utilizável.
+
+`GET /api/v1/checkout` exige usuário ativo autenticado e retorna apenas seus
+pedidos ativos, ordenados por ID decrescente. Inclui pedidos pagos, não pagos
+e cancelados, bem como suas seleções originais, mesmo se os itens do catálogo
+estiverem inativos. Cada pedido inclui status, UUID, data de pagamento e
+cancelamento, tamanho, sabor, decoração e acompanhamento opcionais,
+quantidade do acompanhamento, entrega e endereço; não inclui IDs Stripe.
+
+Todas essas rotas aceitam `page` (padrão `1`, entre `1` e `1000000`) e
+`page_size` (padrão `20`, entre `1` e `100`) e retornam `items`, `total`,
+`page` e `page_size`. `total` considera os filtros antes da paginação.
+
 ## Painel administrativo
 
 As rotas abaixo exigem autenticação com perfil de administrador e usam o
