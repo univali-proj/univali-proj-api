@@ -80,6 +80,30 @@ def paid_order_count(db: DB) -> OrderCount:
     return OrderCount(count=count or 0)
 
 
+@router.get(
+    "/finance-records",
+    response_model=Page[FinanceRecordResponse],
+    summary="Lista os registros financeiros",
+    description="Lista pagamentos e reembolsos, incluindo pedidos cancelados ou concluídos.",
+)
+def list_finance_records(
+    db: DB, page: PageNumber = 1, page_size: PageSize = 20
+) -> Page[FinanceRecordResponse]:
+    total = db.scalar(select(func.count()).select_from(FinanceRecord)) or 0
+    records = db.scalars(
+        select(FinanceRecord)
+        .order_by(FinanceRecord.id.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    ).all()
+    return Page[FinanceRecordResponse](
+        items=[FinanceRecordResponse.model_validate(record) for record in records],
+        total=total,
+        page=page,
+        page_size=page_size,
+    )
+
+
 @router.get("/orders", response_model=Page[AdminOrder])
 def paid_orders(
     db: DB,

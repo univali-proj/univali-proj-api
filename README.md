@@ -197,7 +197,14 @@ Retorna `201` com `id`, `checkout_order_id`, `amount` e `refund=true`.
 Só é permitido um reembolso por pedido, mesmo parcial: novas tentativas
 retornam `409`, inclusive se repetirem o valor original.
 
-Não existem rotas genéricas de criação, edição, exclusão ou listagem de
+`GET /api/v1/admin/finance-records` exige administrador ativo e lista pagamentos
+e reembolsos por ID decrescente, incluindo pedidos cancelados ou concluídos.
+Aceita `page` (padrão `1`, de `1` a `1000000`) e `page_size` (padrão `20`, de
+`1` a `100`). Retorna `items`, `total`, `page` e `page_size`; cada item contém
+`id`, `checkout_order_id`, `amount` e `refund`, sem o ID interno da sessão Stripe.
+`total` conta todos os registros financeiros, não apenas a página atual.
+
+Não existem rotas genéricas de criação, edição ou exclusão de
 registros financeiros. A migração cria a tabela sem inventar registros para
 pagamentos antigos. Pedidos já pagos sem registro financeiro não podem receber
 um registro de reembolso por esta ação. Aplique `alembic upgrade head` antes
@@ -210,6 +217,8 @@ prefixo `/api/v1/admin`:
 
 - `GET /orders/count`: quantidade de pedidos pagos e ativos.
 - `GET /orders`: pedidos pagos e ativos, do mais recente para o mais antigo.
+- `GET /finance-records`: pagamentos e reembolsos por ID decrescente, com
+  paginação e sem filtrar pelo estado do pedido.
 - `DELETE /orders/{order_id}`: conclui o pedido, definindo `active=false` sem
   excluir o registro.
 - `POST /orders/{order_id}/refund`: registra um único reembolso financeiro de

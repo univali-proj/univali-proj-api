@@ -116,6 +116,7 @@ def stripe_calls(monkeypatch: pytest.MonkeyPatch) -> dict[str, MagicMock]:
     [
         ("GET", "/orders"),
         ("GET", "/orders/count"),
+        ("GET", "/finance-records"),
         ("POST", "/orders/1/cancel"),
         ("DELETE", "/orders/1"),
         ("POST", "/orders/1/refund"),
@@ -806,6 +807,74 @@ def recorded_payment(db: Session, cancellable_order: CheckoutOrder) -> FinanceRe
     db.add(payment)
     db.commit()
     return payment
+
+
+def test_finance_records_paginate_payments_and_refunds_including_concluded_orders(
+    client: TestClient,
+    db: Session,
+    headers: dict[str, str],
+    cancellable_order: CheckoutOrder,
+    recorded_payment: FinanceRecord,
+) -> None:
+    cancellable_order.cancelled_at = datetime.now(UTC)
+    cancellable_order.active = False
+    other_order = CheckoutOrder(
+        user=cancellable_order.user,
+        cake_size=cancellable_order.cake_size,
+        cake_flavor=cancellable_order.cake_flavor,
+        paid=True,
+    )
+    db.add(other_order)
+    db.commit()
+    other_payment = FinanceRecord(
+        checkout_order_id=other_order.id,
+        amount=8000,
+        stripe_session_id=f"cs_{uuid4().hex}",
+    )
+    refund = FinanceRecord(
+        checkout_order_id=cancellable_order.id,
+        amount=recorded_payment.amount // 2,
+        refund=True,
+    )
+    db.add_all([other_payment, refund])
+    db.commit()
+    expected_ids = sorted(
+        [recorded_payment.id, other_payment.id, refund.id], reverse=True
+    )
+    path = PREFIX + "/finance-records"
+    first = client.get(path, headers=headers, params={"page_size": 2})
+    second = client.get(path, headers=headers, params={"page": 2, "page_size": 2})
+    beyond = client.get(path, headers=headers, params={"page": 3, "page_size": 2})
+    default = client.get(path, headers=headers)
+    assert (
+        first.status_code
+        == second.status_code
+        == beyond.status_code
+        == default.status_code
+        == 200
+    )
+    assert (
+        first.json()["total"]
+        == second.json()["total"]
+        == beyond.json()["total"]
+        == len(expected_ids)
+    )
+    assert [item["id"] for item in first.json()["items"]] == expected_ids[:2]
+    assert [item["id"] for item in second.json()["items"]] == expected_ids[2:]
+    assert not beyond.json()["items"]
+    assert [item["id"] for item in default.json()["items"]] == expected_ids
+    assert sum(item["refund"] for item in default.json()["items"]) == 1
+
+
+@pytest.mark.parametrize(
+    "params",
+    [{"page": 0}, {"page": 1_000_001}, {"page_size": 0}, {"page_size": 101}],
+)
+def test_finance_records_reject_invalid_pagination(
+    client: TestClient, headers: dict[str, str], params: dict[str, int]
+) -> None:
+    response = client.get(PREFIX + "/finance-records", headers=headers, params=params)
+    assert response.status_code == 422
 
 
 @pytest.mark.parametrize("full_refund", [False, True])
