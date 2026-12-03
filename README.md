@@ -87,6 +87,33 @@ cliente é conhecido, ele também é registrado.
 
 Documentação da API: https://docs.stripe.com/api
 
+### Webhook de pagamentos
+
+Configure `STRIPE_WEBHOOK_SECRET` com o segredo de assinatura do endpoint Stripe
+(`whsec_...`), diferente de `STRIPE_SECRET_KEY`, e aplique `alembic upgrade head`.
+Cadastre `POST /api/v1/stripe/event` como destino de eventos no painel Stripe.
+O endpoint não usa JWT: exige a assinatura `Stripe-Signature` sobre o corpo
+original da requisição.
+
+Os eventos `checkout.session.completed` e
+`checkout.session.async_payment_succeeded` marcam o pedido como pago somente
+quando a sessão está no modo `payment` e seu `payment_status` é `paid`.
+O pedido pode ser encontrado pelo ID da sessão atual ou por uma tentativa
+anterior registrada. O webhook não modifica `active` nem registra transações
+financeiras; esse último recurso ainda não foi implementado.
+
+Eventos duplicados e tipos sem handler retornam `200` sem corpo. O registro
+mínimo do evento e a alteração do pedido são confirmados juntos, com proteção
+contra entregas concorrentes. Não são armazenados payloads nem dados pessoais
+na tabela de eventos.
+
+Assinaturas e payloads inválidos retornam `400`; configuração ausente retorna
+`503`. Uma sessão paga sem pedido associado retorna `404`, e o evento não é
+registrado, permitindo reentrega após salvar a associação. Associações
+conflitantes retornam `409`; falhas de banco retornam `500` e também permitem
+reentrega. O processamento deve acontecer somente após persistir a sessão e sua
+associação ao pedido.
+
 ## Painel administrativo
 
 As rotas abaixo exigem autenticação com perfil de administrador e usam o
