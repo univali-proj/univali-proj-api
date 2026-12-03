@@ -26,11 +26,13 @@ from sqlalchemy.pool import StaticPool
 from app.core.config import Environment, Settings
 from app.core.database import Base, get_db
 from app.main import create_app
+from app.models.finance_record import FinanceRecord
 from app.models.product import (
     CakeFlavor,
     CakeSize,
     CheckoutOrder,
     CheckoutSessionAttempt,
+    Price,
 )
 from app.models.stripe_event import StripeEvent
 from app.models.user import User
@@ -94,6 +96,7 @@ def _event(
     *,
     event_type: str = "checkout.session.completed",
     payment_status: str = "paid",
+    amount_total: int = 12_000,
 ) -> dict[str, object]:
     return {
         "id": f"evt_{uuid4().hex}",
@@ -105,6 +108,8 @@ def _event(
                 "object": "checkout.session",
                 "mode": "payment",
                 "payment_status": payment_status,
+                "amount_total": amount_total,
+                "currency": "brl",
             }
         },
     }
@@ -146,8 +151,11 @@ def test_paid_event_updates_order_and_is_idempotent(
     cancellation_time = datetime.now(UTC) - timedelta(days=1)
     order.cancelled_at = cancellation_time
     order.paid = already_paid
+    payment_amount = 12_000
+    catalog_price = Price(amount=payment_amount * 2, stripe_id=f"price_{uuid4().hex}")
+    order.cake_size.price = catalog_price
     db.commit()
-    event = _event(order.stripe_id, event_type=event_type)
+    event = _event(order.stripe_id, event_type=event_type, amount_total=payment_amount)
     before = datetime.now(UTC)
     response = _send(client, event)
     after = datetime.now(UTC)
@@ -165,6 +173,14 @@ def test_paid_event_updates_order_and_is_idempotent(
     cancelled_at = order.cancelled_at
     assert cancelled_at is not None
     assert cancelled_at.replace(tzinfo=UTC) == cancellation_time
+    financial_payment = db.scalar(select(FinanceRecord))
+    assert financial_payment is not None
+    finance_id = financial_payment.id
+    assert financial_payment.amount == payment_amount
+    assert financial_payment.checkout_order_id == order.id
+    assert financial_payment.refund is False
+    catalog_price.amount = payment_amount * 3
+    db.commit()
     receipt = db.get(StripeEvent, event["id"])
     assert receipt is not None
     assert _send(client, event).status_code == 200
@@ -172,14 +188,27 @@ def test_paid_event_updates_order_and_is_idempotent(
     clock = MagicMock()
     clock.now.return_value = after + timedelta(hours=1)
     monkeypatch.setattr("app.services.stripe_webhook.datetime", clock)
+    later_type = (
+        "checkout.session.async_payment_succeeded"
+        if event_type == "checkout.session.completed"
+        else "checkout.session.completed"
+    )
     assert (
-        _send(client, _event(order.stripe_id, event_type=event_type)).status_code == 200
+        _send(
+            client,
+            _event(order.stripe_id, event_type=later_type, amount_total=payment_amount),
+        ).status_code
+        == 200
     )
     db.refresh(order)
     assert order.paid_at is not None
     assert order.paid_at.replace(tzinfo=UTC) == first_time
     assert order.uuid == first_uuid
     assert db.scalar(select(func.count()).select_from(StripeEvent)) == 2
+    assert db.scalar(select(func.count()).select_from(FinanceRecord)) == 1
+    db.refresh(financial_payment)
+    assert financial_payment.id == finance_id
+    assert financial_payment.amount == payment_amount
 
 
 def test_pending_completion_then_async_success(
@@ -192,6 +221,7 @@ def test_pending_completion_then_async_success(
     assert order.paid is False
     assert order.paid_at is None
     assert order.uuid is None
+    assert db.scalar(select(FinanceRecord)) is None
     success = _event(
         order.stripe_id, event_type="checkout.session.async_payment_succeeded"
     )
@@ -219,6 +249,9 @@ def test_old_session_attempt_can_mark_order_paid_without_reactivating_it(
     db.refresh(order)
     assert order.paid is True
     assert order.active is False
+    financial_payment = db.scalar(select(FinanceRecord))
+    assert financial_payment is not None
+    assert financial_payment.stripe_session_id == old_session_id
 
 
 def test_unknown_events_are_acknowledged_and_recorded(
@@ -243,6 +276,7 @@ def test_nonpaid_events_do_not_mark_order_paid(
     assert order.paid is False
     assert order.paid_at is None
     assert order.uuid is None
+    assert db.scalar(select(FinanceRecord)) is None
 
 
 def test_malformed_checkout_event_can_be_retried(
@@ -312,11 +346,75 @@ def test_commit_failure_rolls_back_receipt_and_payment(
     assert order.paid is False
     assert order.paid_at is None
     assert order.uuid is None
+    assert db.scalar(select(FinanceRecord)) is None
     assert _send(client, event).status_code == 200
     db.refresh(order)
     assert order.paid is True
     assert order.paid_at is not None
     assert order.uuid is not None
+    assert db.scalar(select(FinanceRecord)) is not None
+
+
+@pytest.mark.parametrize(
+    ("amount", "currency"),
+    [
+        (None, "brl"),
+        (-1, "brl"),
+        ("12000", "brl"),
+        (True, "brl"),
+        (9_223_372_036_854_775_808, "brl"),
+        (12000, "usd"),
+    ],
+)
+def test_invalid_payment_money_does_not_persist_receipt_or_finance(
+    client: TestClient,
+    db: Session,
+    order: CheckoutOrder,
+    amount: object,
+    currency: str,
+) -> None:
+    assert order.stripe_id is not None
+    event = _event(order.stripe_id)
+    event["data"] = {
+        "object": {
+            "id": order.stripe_id,
+            "object": "checkout.session",
+            "mode": "payment",
+            "payment_status": "paid",
+            "amount_total": amount,
+            "currency": currency,
+        }
+    }
+    assert _send(client, event).status_code == 400
+    assert db.get(StripeEvent, event["id"]) is None
+    assert db.scalar(select(FinanceRecord)) is None
+    db.refresh(order)
+    assert order.paid is False
+    assert order.uuid is None
+    assert order.paid_at is None
+
+
+@pytest.mark.parametrize("different_session", [False, True])
+def test_conflicting_payment_does_not_replace_financial_record(
+    client: TestClient, db: Session, order: CheckoutOrder, different_session: bool
+) -> None:
+    assert order.stripe_id is not None
+    amount = 5_000
+    assert (
+        _send(client, _event(order.stripe_id, amount_total=amount)).status_code == 200
+    )
+    session_id = order.stripe_id
+    if different_session:
+        session_id = f"cs_{uuid4().hex}"
+        order.session_attempts.append(CheckoutSessionAttempt(stripe_id=session_id))
+        db.commit()
+    event = _event(session_id, amount_total=amount if different_session else amount + 1)
+    assert _send(client, event).status_code == 409
+    assert db.get(StripeEvent, event["id"]) is None
+    records = db.scalars(select(FinanceRecord)).all()
+    assert len(records) == 1
+    assert records[0].amount == amount
+    assert records[0].stripe_session_id == order.stripe_id
 
 
 def test_uuid_collision_rolls_back_payment_and_can_be_retried(
@@ -427,5 +525,58 @@ def test_concurrent_deliveries_dispatch_only_once(
         assert dispatch_count == 1
         with Session(engine) as session:
             assert session.scalar(select(func.count()).select_from(StripeEvent)) == 1
+    finally:
+        engine.dispose()
+
+
+def test_concurrent_success_notifications_record_only_one_payment(
+    tmp_path: Path,
+) -> None:
+    from sqlalchemy.engine import URL
+
+    engine = create_engine(URL.create("sqlite", database=str(tmp_path / "payments.db")))
+    Base.metadata.create_all(engine)
+    try:
+        with Session(engine) as session:
+            session_id = f"cs_{uuid4().hex}"
+            order = CheckoutOrder(
+                user=User(
+                    name="Customer", email="customer@example.com", password="hash"
+                ),
+                cake_size=CakeSize(name="Size", stripe_id=f"prod_{uuid4().hex}"),
+                cake_flavor=CakeFlavor(name="Flavor"),
+                stripe_id=session_id,
+            )
+            session.add(order)
+            session.commit()
+            order_id = order.id
+        events = [
+            WebhookEvent.model_validate(_event(session_id, event_type=event_type))
+            for event_type in [
+                "checkout.session.completed",
+                "checkout.session.async_payment_succeeded",
+            ]
+        ]
+        barrier = Barrier(2)
+
+        def deliver(event: WebhookEvent) -> None:
+            with Session(engine) as session:
+                barrier.wait(timeout=5)
+                process_event(event, session)
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [executor.submit(deliver, event) for event in events]
+            for future in futures:
+                future.result(timeout=10)
+        with Session(engine) as session:
+            records = session.scalars(select(FinanceRecord)).all()
+            assert len(records) == 1
+            assert records[0].checkout_order_id == order_id
+            assert records[0].stripe_session_id == session_id
+            assert records[0].refund is False
+            assert session.scalar(select(func.count()).select_from(StripeEvent)) == 2
+            paid_order = session.get(CheckoutOrder, order_id)
+            assert paid_order is not None
+            assert paid_order.paid is True
     finally:
         engine.dispose()

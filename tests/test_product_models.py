@@ -13,13 +13,14 @@ from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.config import Config
 from alembic.migration import MigrationContext
-from sqlalchemy import create_engine, event, inspect, text
+from sqlalchemy import create_engine, event, func, inspect, select, text
 from sqlalchemy.engine import URL, Engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.database import Base
+from app.models.finance_record import FinanceRecord
 from app.models.product import (
     Accompaniment,
     CakeDecoration,
@@ -258,6 +259,7 @@ def test_migration_matches_models_and_preserves_users_on_downgrade(
             )
         command.upgrade(config, "head")
         with Session(engine) as session:
+            assert session.scalar(select(func.count()).select_from(FinanceRecord)) == 0
             existing_order = session.get(CheckoutOrder, 1)
             assert existing_order is not None
             assert existing_order.delivery is False

@@ -11,6 +11,7 @@ from sqlalchemy.sql import ColumnElement
 from app.core.database import get_db
 from app.core.routing import ApiRoute
 from app.core.security import require_admin
+from app.models.finance_record import FinanceRecord
 from app.models.product import (
     Accompaniment,
     CakeDecoration,
@@ -29,8 +30,10 @@ from app.schemas.admin import (
     ProductUpdate,
 )
 from app.schemas.checkout_order import OrderStatus
+from app.schemas.finance_record import FinanceRecordResponse, RefundRequest
 from app.services.admin_catalog import create_product, update_product
 from app.services.checkout_orders import cancel_order, conclude_order
+from app.services.finance_records import record_refund
 
 DB = Annotated[Session, Depends(get_db)]
 PageNumber = Annotated[int, Query(ge=1, le=1_000_000)]
@@ -130,6 +133,17 @@ def cancel_admin_order(order_id: int, db: DB) -> CheckoutOrder:
 )
 def conclude_admin_order(order_id: int, db: DB) -> CheckoutOrder:
     return conclude_order(db, order_id)
+
+
+@router.post(
+    "/orders/{order_id}/refund",
+    response_model=FinanceRecordResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Registra o reembolso de um pedido",
+    description="Registra um reembolso já realizado externamente, sem chamada à Stripe.",
+)
+def refund_admin_order(order_id: int, payload: RefundRequest, db: DB) -> FinanceRecord:
+    return record_refund(db, order_id, payload.amount)
 
 
 @router.get("/cake-sizes", response_model=Page[CatalogItem])

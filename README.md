@@ -99,8 +99,10 @@ Os eventos `checkout.session.completed` e
 `checkout.session.async_payment_succeeded` marcam o pedido como pago somente
 quando a sessão está no modo `payment` e seu `payment_status` é `paid`.
 O pedido pode ser encontrado pelo ID da sessão atual ou por uma tentativa
-anterior registrada. O webhook não modifica `active` nem registra transações
-financeiras; esse último recurso ainda não foi implementado.
+anterior registrada. O webhook não modifica `active` e registra o pagamento em
+um `FinanceRecord`, junto com a atualização do pedido e o recibo do evento.
+O valor é o `amount_total` da sessão assinada, em BRL, nunca a soma dos preços
+atuais do catálogo.
 
 Eventos duplicados e tipos sem handler retornam `200` sem corpo. O registro
 mínimo do evento e a alteração do pedido são confirmados juntos, com proteção
@@ -133,8 +135,9 @@ pedidos pagos e ativos. UUIDs inexistentes retornam uma lista vazia; filtros
 inválidos retornam `422`. Não existe ainda uma rota GET de pedidos do cliente.
 
 O UUID dificulta adivinhar referências, mas não substitui autenticação nem
-verificação de propriedade. Um futuro reembolso deverá validar que o usuário
-autenticado é dono do pedido; conhecer o UUID não autoriza o reembolso.
+verificação de propriedade. O registro de reembolso exige administrador.
+Uma futura ação de reembolso solicitada pelo cliente deverá validar que ele é
+dono do pedido; conhecer o UUID não autoriza o reembolso.
 
 ### Cancelamento de pedidos
 
@@ -170,6 +173,36 @@ entrega ou resolução de um reembolso. Ela não realiza reembolso na Stripe,
 não expira sessões e não registra cancelamento. O pedido deixa a listagem e a
 contagem de pedidos pagos e ativos, inclusive buscas por UUID nessa listagem.
 
+### Registros financeiros
+
+Um `FinanceRecord` contém um ID único, `checkout_order_id`, `amount` em centavos
+BRL e `refund` (padrão `false`). O pagamento guarda internamente o ID da sessão
+Stripe. Cada pedido permite no máximo um registro de pagamento e um de
+reembolso, com restrição de unicidade no banco.
+
+O registro de pagamento usa o `amount_total` da sessão Stripe paga. Eventos
+duplicados ou distintos sobre a mesma sessão e o mesmo valor não criam outro
+registro. Uma segunda sessão paga para o mesmo pedido, ou um valor conflitante,
+retorna `409` e exige investigação; o histórico financeiro não é sobrescrito.
+Valores ausentes, inválidos ou em outra moeda retornam `400` no webhook.
+
+`POST /api/v1/admin/orders/{order_id}/refund` exige administrador ativo e
+recebe `{"amount": 6000}`. O valor deve ser um inteiro positivo, em centavos,
+não maior que o pagamento registrado. O pedido precisa ter `cancelled_at`
+preenchido e um registro financeiro de pagamento.
+
+A ação somente registra um reembolso já realizado externamente; não chama a
+Stripe nem altera `paid`, `paid_at`, `active`, `cancelled_at` ou o UUID do pedido.
+Retorna `201` com `id`, `checkout_order_id`, `amount` e `refund=true`.
+Só é permitido um reembolso por pedido, mesmo parcial: novas tentativas
+retornam `409`, inclusive se repetirem o valor original.
+
+Não existem rotas genéricas de criação, edição, exclusão ou listagem de
+registros financeiros. A migração cria a tabela sem inventar registros para
+pagamentos antigos. Pedidos já pagos sem registro financeiro não podem receber
+um registro de reembolso por esta ação. Aplique `alembic upgrade head` antes
+de processar novos pagamentos.
+
 ## Painel administrativo
 
 As rotas abaixo exigem autenticação com perfil de administrador e usam o
@@ -179,6 +212,8 @@ prefixo `/api/v1/admin`:
 - `GET /orders`: pedidos pagos e ativos, do mais recente para o mais antigo.
 - `DELETE /orders/{order_id}`: conclui o pedido, definindo `active=false` sem
   excluir o registro.
+- `POST /orders/{order_id}/refund`: registra um único reembolso financeiro de
+  pedido cancelado, sem realizar a transferência pela Stripe.
 - `GET /cake-sizes`, `/cake-flavors`, `/cake-decorations` e `/accompaniments`:
   catálogo, incluindo itens ativos e inativos.
 - `POST` nos quatro caminhos de catálogo: cria um item.

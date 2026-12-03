@@ -1,6 +1,9 @@
 import os
 from collections.abc import Generator
 from datetime import UTC, datetime, timedelta
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier
 from unittest.mock import MagicMock
 from uuid import UUID, uuid4
 
@@ -10,9 +13,11 @@ os.environ.setdefault("SECRET_KEY", "test-secret-key-with-at-least-32-bytes")
 
 import pytest
 import stripe
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, select
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy import create_engine, func, select
+from sqlalchemy.engine import URL
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -20,6 +25,7 @@ from app.core.config import Environment, Settings
 from app.core.database import Base, get_db
 from app.core.security import create_access_token
 from app.main import create_app
+from app.models.finance_record import FinanceRecord
 from app.models.product import (
     Accompaniment,
     CakeDecoration,
@@ -28,6 +34,7 @@ from app.models.product import (
     CheckoutOrder,
 )
 from app.models.user import User, UserRole
+from app.services.finance_records import record_refund
 
 PREFIX = "/api/v1/admin"
 SECRET = "test-secret-key-with-at-least-32-bytes"
@@ -111,6 +118,7 @@ def stripe_calls(monkeypatch: pytest.MonkeyPatch) -> dict[str, MagicMock]:
         ("GET", "/orders/count"),
         ("POST", "/orders/1/cancel"),
         ("DELETE", "/orders/1"),
+        ("POST", "/orders/1/refund"),
         *[("GET", path) for path, _ in CATALOG],
         *[("POST", path) for path, _ in CATALOG],
         *[("PUT", f"{path}/1") for path, _ in CATALOG],
@@ -785,3 +793,205 @@ def test_conclusion_commit_failure_preserves_activity_and_allows_retry(
     assert client.delete(path, headers=headers).status_code == 200
     db.refresh(order)
     assert order.active is False
+
+
+@pytest.fixture()
+def recorded_payment(db: Session, cancellable_order: CheckoutOrder) -> FinanceRecord:
+    cancellable_order.paid = True
+    payment = FinanceRecord(
+        checkout_order_id=cancellable_order.id,
+        amount=12_000,
+        stripe_session_id=f"cs_{uuid4().hex}",
+    )
+    db.add(payment)
+    db.commit()
+    return payment
+
+
+@pytest.mark.parametrize("full_refund", [False, True])
+def test_refund_records_one_reimbursement_without_modifying_order_or_payment(
+    client: TestClient,
+    db: Session,
+    headers: dict[str, str],
+    cancellable_order: CheckoutOrder,
+    recorded_payment: FinanceRecord,
+    monkeypatch: pytest.MonkeyPatch,
+    full_refund: bool,
+) -> None:
+    order = cancellable_order
+    cancellation_time = datetime.now(UTC)
+    payment_time = cancellation_time - timedelta(days=1)
+    order.cancelled_at = cancellation_time
+    order.paid_at = payment_time
+    original_active = not full_refund
+    order.active = original_active
+    order_uuid = uuid4()
+    order.uuid = order_uuid
+    db.commit()
+    stripe_refund = MagicMock()
+    monkeypatch.setattr(stripe.Refund, "create", stripe_refund)
+    original_amount = recorded_payment.amount
+    amount = original_amount if full_refund else original_amount // 2
+    path = f"{PREFIX}/orders/{order.id}/refund"
+    response = client.post(path, headers=headers, json={"amount": amount})
+    assert response.status_code == 201
+    refund = db.get(FinanceRecord, response.json()["id"])
+    assert refund is not None
+    assert refund.refund is True
+    assert refund.amount == amount
+    assert refund.checkout_order_id == order.id
+    assert refund.id != recorded_payment.id
+    assert refund.stripe_session_id is None
+    assert (
+        client.post(path, headers=headers, json={"amount": amount}).status_code == 409
+    )
+    assert client.post(path, headers=headers, json={"amount": 1}).status_code == 409
+    assert db.scalar(select(func.count()).select_from(FinanceRecord)) == 2
+    stripe_refund.assert_not_called()
+    db.refresh(order)
+    assert order.paid is True
+    assert order.active is original_active
+    stored_cancellation = order.cancelled_at
+    stored_payment_time = order.paid_at
+    assert stored_cancellation is not None
+    assert stored_cancellation.replace(tzinfo=UTC) == cancellation_time
+    assert stored_payment_time is not None
+    assert stored_payment_time.replace(tzinfo=UTC) == payment_time
+    assert order.uuid == order_uuid
+    db.refresh(recorded_payment)
+    assert recorded_payment.refund is False
+    assert recorded_payment.amount == original_amount
+
+
+def test_refund_requires_cancellation_payment_and_amount_within_received_total(
+    client: TestClient,
+    db: Session,
+    headers: dict[str, str],
+    cancellable_order: CheckoutOrder,
+) -> None:
+    order = cancellable_order
+    path = f"{PREFIX}/orders/{order.id}/refund"
+    assert client.post(path, headers=headers, json={"amount": 1}).status_code == 409
+    order.cancelled_at = datetime.now(UTC)
+    order.paid = True
+    db.commit()
+    assert client.post(path, headers=headers, json={"amount": 1}).status_code == 409
+    payment = FinanceRecord(
+        checkout_order_id=order.id, amount=500, stripe_session_id=f"cs_{uuid4().hex}"
+    )
+    db.add(payment)
+    db.commit()
+    assert client.post(path, headers=headers, json={"amount": 501}).status_code == 422
+    assert (
+        client.post(
+            f"{PREFIX}/orders/{order.id + 1}/refund",
+            headers=headers,
+            json={"amount": 1},
+        ).status_code
+        == 404
+    )
+    assert db.scalar(select(func.count()).select_from(FinanceRecord)) == 1
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"amount": 0},
+        {"amount": -1},
+        {"amount": True},
+        {"amount": "1"},
+        {"amount": 1.5},
+        {"amount": 9_223_372_036_854_775_808},
+        {"amount": 1, "refund": False},
+    ],
+)
+def test_invalid_refund_input_does_not_create_financial_records(
+    client: TestClient,
+    db: Session,
+    headers: dict[str, str],
+    cancellable_order: CheckoutOrder,
+    payload: dict[str, object],
+) -> None:
+    response = client.post(
+        f"{PREFIX}/orders/{cancellable_order.id}/refund", headers=headers, json=payload
+    )
+    assert response.status_code == 422
+    assert db.scalar(select(FinanceRecord)) is None
+
+
+def test_refund_commit_failure_rolls_back_and_allows_retry(
+    client: TestClient,
+    db: Session,
+    headers: dict[str, str],
+    cancellable_order: CheckoutOrder,
+    recorded_payment: FinanceRecord,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cancellable_order.cancelled_at = datetime.now(UTC)
+    db.commit()
+    amount = recorded_payment.amount // 2
+    path = f"{PREFIX}/orders/{cancellable_order.id}/refund"
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "commit", MagicMock(side_effect=SQLAlchemyError()))
+        assert (
+            client.post(path, headers=headers, json={"amount": amount}).status_code
+            == 500
+        )
+    assert db.scalar(select(func.count()).select_from(FinanceRecord)) == 1
+    assert (
+        client.post(path, headers=headers, json={"amount": amount}).status_code == 201
+    )
+    assert db.scalar(select(func.count()).select_from(FinanceRecord)) == 2
+
+
+def test_concurrent_refunds_allow_only_one_financial_record(tmp_path: Path) -> None:
+    engine = create_engine(URL.create("sqlite", database=str(tmp_path / "refunds.db")))
+    Base.metadata.create_all(engine)
+    try:
+        with Session(engine) as session:
+            order = CheckoutOrder(
+                user=User(
+                    name="Customer", email="customer@example.com", password="hash"
+                ),
+                cake_size=CakeSize(name="Size", stripe_id=f"prod_{uuid4().hex}"),
+                cake_flavor=CakeFlavor(name="Flavor"),
+                paid=True,
+                cancelled_at=datetime.now(UTC),
+            )
+            session.add(order)
+            session.flush()
+            order_id = order.id
+            session.add(
+                FinanceRecord(
+                    checkout_order_id=order_id,
+                    amount=500,
+                    stripe_session_id=f"cs_{uuid4().hex}",
+                )
+            )
+            session.commit()
+        barrier = Barrier(2)
+
+        def refund() -> int:
+            with Session(engine) as session:
+                barrier.wait(timeout=5)
+                try:
+                    record_refund(session, order_id, 100)
+                except HTTPException as exc:
+                    return exc.status_code
+                return 201
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [executor.submit(refund) for _ in range(2)]
+            statuses = [future.result(timeout=10) for future in futures]
+        assert sorted(statuses) == [201, 409]
+        with Session(engine) as session:
+            assert session.scalar(select(func.count()).select_from(FinanceRecord)) == 2
+            session.add(
+                FinanceRecord(checkout_order_id=order_id, amount=1, refund=True)
+            )
+            with pytest.raises(IntegrityError):
+                session.commit()
+            session.rollback()
+    finally:
+        engine.dispose()

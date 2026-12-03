@@ -13,7 +13,12 @@ from sqlalchemy.orm import Session
 
 from app.models.product import CheckoutOrder, CheckoutSessionAttempt
 from app.models.stripe_event import StripeEvent
-from app.schemas.stripe_event import CheckoutNotification, WebhookEvent
+from app.schemas.stripe_event import (
+    CheckoutNotification,
+    PaidCheckoutNotification,
+    WebhookEvent,
+)
+from app.services.finance_records import record_payment
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +34,18 @@ def _checkout_fulfill(event: WebhookEvent, db: Session) -> None:
 
     if checkout.mode != "payment" or checkout.payment_status != "paid":
         return
+    try:
+        payment = PaidCheckoutNotification.model_validate(event.data.object)
+    except ValidationError as exc:
+        logger.warning(
+            'event="stripe_checkout_payment_invalid" stripe_event_id=%r '
+            'message="payment amount or currency is invalid"',
+            event.id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Dados financeiros da sessão de pagamento inválidos.",
+        ) from exc
 
     attempt_orders = select(CheckoutSessionAttempt.order_id).where(
         CheckoutSessionAttempt.stripe_id == checkout.id
@@ -65,6 +82,7 @@ def _checkout_fulfill(event: WebhookEvent, db: Session) -> None:
             status_code=status.HTTP_409_CONFLICT,
             detail="A sessão de pagamento está associada a pedidos conflitantes.",
         )
+    record_payment(db, orders[0].id, checkout.id, payment.amount_total)
     orders[0].paid = True
     if orders[0].paid_at is None:
         orders[0].paid_at = datetime.now(UTC)
