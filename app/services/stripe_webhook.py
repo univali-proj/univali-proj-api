@@ -1,5 +1,6 @@
 import logging
 from collections.abc import Callable
+from datetime import UTC, datetime
 
 from fastapi import HTTPException, status
 from pydantic import ValidationError
@@ -64,6 +65,8 @@ def _checkout_fulfill(event: WebhookEvent, db: Session) -> None:
             detail="A sessão de pagamento está associada a pedidos conflitantes.",
         )
     orders[0].paid = True
+    if orders[0].paid_at is None:
+        orders[0].paid_at = datetime.now(UTC)
 
 
 EVENT_HANDLERS: dict[str, Callable[[WebhookEvent, Session], None]] = {

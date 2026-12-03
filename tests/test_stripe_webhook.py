@@ -5,6 +5,7 @@ import os
 import time
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Barrier, Lock
 from unittest.mock import MagicMock
@@ -132,21 +133,49 @@ def _send(client: TestClient, event: dict[str, object]):
     "event_type",
     ["checkout.session.completed", "checkout.session.async_payment_succeeded"],
 )
+@pytest.mark.parametrize("already_paid", [False, True])
 def test_paid_event_updates_order_and_is_idempotent(
-    client: TestClient, db: Session, order: CheckoutOrder, event_type: str
+    client: TestClient,
+    db: Session,
+    order: CheckoutOrder,
+    event_type: str,
+    monkeypatch: pytest.MonkeyPatch,
+    already_paid: bool,
 ) -> None:
     assert order.stripe_id is not None
+    cancellation_time = datetime.now(UTC) - timedelta(days=1)
+    order.cancelled_at = cancellation_time
+    order.paid = already_paid
+    db.commit()
     event = _event(order.stripe_id, event_type=event_type)
+    before = datetime.now(UTC)
     response = _send(client, event)
+    after = datetime.now(UTC)
     assert response.status_code == 200
     assert not response.content
     db.refresh(order)
     assert order.paid is True
     assert order.active is True
+    assert order.paid_at is not None
+    first_time = order.paid_at.replace(tzinfo=UTC)
+    assert before <= first_time <= after
+    cancelled_at = order.cancelled_at
+    assert cancelled_at is not None
+    assert cancelled_at.replace(tzinfo=UTC) == cancellation_time
     receipt = db.get(StripeEvent, event["id"])
     assert receipt is not None
     assert _send(client, event).status_code == 200
     assert db.scalar(select(func.count()).select_from(StripeEvent)) == 1
+    clock = MagicMock()
+    clock.now.return_value = after + timedelta(hours=1)
+    monkeypatch.setattr("app.services.stripe_webhook.datetime", clock)
+    assert (
+        _send(client, _event(order.stripe_id, event_type=event_type)).status_code == 200
+    )
+    db.refresh(order)
+    assert order.paid_at is not None
+    assert order.paid_at.replace(tzinfo=UTC) == first_time
+    assert db.scalar(select(func.count()).select_from(StripeEvent)) == 2
 
 
 def test_pending_completion_then_async_success(
@@ -157,6 +186,7 @@ def test_pending_completion_then_async_success(
     assert _send(client, pending).status_code == 200
     db.refresh(order)
     assert order.paid is False
+    assert order.paid_at is None
     success = _event(
         order.stripe_id, event_type="checkout.session.async_payment_succeeded"
     )
@@ -168,6 +198,7 @@ def test_pending_completion_then_async_success(
     )
     db.refresh(order)
     assert order.paid is True
+    assert order.paid_at is not None
     assert db.scalar(select(func.count()).select_from(StripeEvent)) == 3
 
 
@@ -204,6 +235,7 @@ def test_nonpaid_events_do_not_mark_order_paid(
     assert _send(client, event).status_code == 200
     db.refresh(order)
     assert order.paid is False
+    assert order.paid_at is None
 
 
 def test_malformed_checkout_event_can_be_retried(
@@ -271,9 +303,11 @@ def test_commit_failure_rolls_back_receipt_and_payment(
     assert db.get(StripeEvent, event["id"]) is None
     db.refresh(order)
     assert order.paid is False
+    assert order.paid_at is None
     assert _send(client, event).status_code == 200
     db.refresh(order)
     assert order.paid is True
+    assert order.paid_at is not None
 
 
 @pytest.mark.parametrize(

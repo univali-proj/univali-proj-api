@@ -10,6 +10,7 @@ from pydantic import (
 )
 
 from app.models.product import Price
+from app.schemas.checkout_order import OrderStatus
 
 ProductName = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)
@@ -68,10 +69,7 @@ class OrderSelection(BaseModel):
     name: str
 
 
-class AdminOrder(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
-    id: int
+class AdminOrder(OrderStatus):
     user: OrderUser
     cake_size: OrderSelection
     cake_flavor: OrderSelection
@@ -80,8 +78,6 @@ class AdminOrder(BaseModel):
     accompaniment_quantity: int | None
     delivery: bool
     address: str | None
-    paid: bool
-    active: bool
 
 
 class OrderCount(BaseModel):

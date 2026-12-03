@@ -1,17 +1,13 @@
-import logging
-from collections.abc import Callable, Coroutine
-from typing import Annotated, Any
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.concurrency import run_in_threadpool
-from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
-from fastapi.routing import APIRoute
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, joinedload
 
 from app.core.database import get_db
+from app.core.routing import ApiRoute
 from app.core.security import require_admin
 from app.models.product import (
     Accompaniment,
@@ -30,45 +26,20 @@ from app.schemas.admin import (
     ProductCreate,
     ProductUpdate,
 )
+from app.schemas.checkout_order import OrderStatus
 from app.services.admin_catalog import create_product, update_product
+from app.services.checkout_orders import cancel_order
 
-logger = logging.getLogger(__name__)
 DB = Annotated[Session, Depends(get_db)]
 PageNumber = Annotated[int, Query(ge=1, le=1_000_000)]
 PageSize = Annotated[int, Query(ge=1, le=100)]
-
-
-class AdminRoute(APIRoute):
-    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
-        handler = super().get_route_handler()
-
-        async def route_handler(request: Request) -> Response:
-            try:
-                return await handler(request)
-            except RequestValidationError:
-                return JSONResponse(
-                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                    content={"detail": "Os dados informados são inválidos."},
-                )
-            except SQLAlchemyError as exc:
-                logger.error(
-                    'event="admin_database_error" error_type=%r '
-                    'message="admin database operation failed"',
-                    type(exc).__name__,
-                )
-                return JSONResponse(
-                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                    content={"detail": "Não foi possível acessar os dados."},
-                )
-
-        return route_handler
 
 
 router = APIRouter(
     prefix="/admin",
     tags=["Admin"],
     dependencies=[Depends(require_admin)],
-    route_class=AdminRoute,
+    route_class=ApiRoute,
 )
 
 
@@ -132,6 +103,11 @@ def paid_orders(
         page=page,
         page_size=page_size,
     )
+
+
+@router.post("/orders/{order_id}/cancel", response_model=OrderStatus)
+def cancel_admin_order(order_id: int, db: DB) -> CheckoutOrder:
+    return cancel_order(db, order_id)
 
 
 @router.get("/cake-sizes", response_model=Page[CatalogItem])

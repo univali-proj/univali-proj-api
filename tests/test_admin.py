@@ -1,5 +1,6 @@
 import os
 from collections.abc import Generator
+from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock
 from uuid import uuid4
 
@@ -108,6 +109,7 @@ def stripe_calls(monkeypatch: pytest.MonkeyPatch) -> dict[str, MagicMock]:
     [
         ("GET", "/orders"),
         ("GET", "/orders/count"),
+        ("POST", "/orders/1/cancel"),
         *[("GET", path) for path, _ in CATALOG],
         *[("POST", path) for path, _ in CATALOG],
         *[("PUT", f"{path}/1") for path, _ in CATALOG],
@@ -480,3 +482,146 @@ def test_catalog_pagination_and_validation(
         ).status_code
         == 422
     )
+
+
+@pytest.fixture()
+def cancellable_order(db: Session) -> CheckoutOrder:
+    order = CheckoutOrder(
+        user=User(name="Customer", email="customer@example.com", password="hash"),
+        cake_size=CakeSize(name="Size", stripe_id=f"prod_{uuid4().hex}"),
+        cake_flavor=CakeFlavor(name="Flavor"),
+    )
+    db.add(order)
+    db.commit()
+    return order
+
+
+@pytest.mark.parametrize("admin_first", [False, True])
+@pytest.mark.parametrize(
+    ("paid", "active"), [(False, True), (True, True), (True, False)]
+)
+def test_cancellation_records_utc_time_without_changing_payment_or_activity(
+    client: TestClient,
+    db: Session,
+    settings: Settings,
+    headers: dict[str, str],
+    cancellable_order: CheckoutOrder,
+    monkeypatch: pytest.MonkeyPatch,
+    admin_first: bool,
+    paid: bool,
+    active: bool,
+) -> None:
+    order = cancellable_order
+    payment_time = datetime.now(UTC) - timedelta(days=1) if paid else None
+    order.paid = paid
+    order.paid_at = payment_time
+    order.active = active
+    db.commit()
+    owner_token = create_access_token(order.user_id, settings=settings)
+    owner_headers = {"Authorization": f"Bearer {owner_token}"}
+    owner_path = f"/api/v1/orders/{order.id}/cancel"
+    admin_path = f"{PREFIX}/orders/{order.id}/cancel"
+    first_path, first_headers = (
+        (admin_path, headers) if admin_first else (owner_path, owner_headers)
+    )
+    before = datetime.now(UTC)
+    response = client.post(first_path, headers=first_headers)
+    after = datetime.now(UTC)
+    assert response.status_code == 200
+    first_time = datetime.fromisoformat(response.json()["cancelled_at"])
+    assert first_time.utcoffset() == timedelta(0)
+    assert before <= first_time <= after
+    assert response.json()["paid"] is paid
+    assert response.json()["active"] is active
+
+    clock = MagicMock()
+    clock.now.return_value = after + timedelta(hours=1)
+    monkeypatch.setattr("app.services.checkout_orders.datetime", clock)
+    second_path, second_headers = (
+        (owner_path, owner_headers) if admin_first else (admin_path, headers)
+    )
+    repeated = client.post(second_path, headers=second_headers)
+    assert repeated.status_code == 200
+    assert datetime.fromisoformat(repeated.json()["cancelled_at"]) == first_time
+    with Session(db.get_bind()) as persisted_db:
+        persisted = persisted_db.get(CheckoutOrder, order.id)
+        assert persisted is not None
+        assert persisted.cancelled_at is not None
+        assert persisted.cancelled_at.replace(tzinfo=UTC) == first_time
+        assert persisted.paid is paid
+        assert persisted.active is active
+        if payment_time is None:
+            assert persisted.paid_at is None
+        else:
+            assert persisted.paid_at is not None
+            assert persisted.paid_at.replace(tzinfo=UTC) == payment_time
+    if paid and active:
+        listing = client.get(PREFIX + "/orders", headers=headers).json()
+        assert listing["total"] == 1
+        item = listing["items"][0]
+        assert datetime.fromisoformat(item["cancelled_at"]) == first_time
+        assert datetime.fromisoformat(item["paid_at"]) == payment_time
+        assert (
+            client.get(PREFIX + "/orders/count", headers=headers).json()["count"] == 1
+        )
+
+
+def test_cancellation_requires_ownership_and_active_authentication(
+    client: TestClient,
+    db: Session,
+    settings: Settings,
+    headers: dict[str, str],
+    cancellable_order: CheckoutOrder,
+) -> None:
+    order = cancellable_order
+    owner_path = f"/api/v1/orders/{order.id}/cancel"
+    assert client.post(owner_path).status_code == 401
+    assert client.post(owner_path, headers=headers).status_code == 404
+    assert (
+        client.post(
+            f"{PREFIX}/orders/{order.id + 1}/cancel", headers=headers
+        ).status_code
+        == 404
+    )
+    owner_token = create_access_token(order.user_id, settings=settings)
+    owner_headers = {"Authorization": f"Bearer {owner_token}"}
+    assert (
+        client.post(
+            f"/api/v1/orders/{order.id + 1}/cancel", headers=owner_headers
+        ).status_code
+        == 404
+    )
+    order.user.active = False
+    db.commit()
+    assert client.post(owner_path, headers=owner_headers).status_code == 403
+    db.refresh(order)
+    assert order.cancelled_at is None
+
+
+@pytest.mark.parametrize("admin", [False, True])
+def test_cancellation_commit_failure_rolls_back_and_allows_retry(
+    client: TestClient,
+    db: Session,
+    settings: Settings,
+    headers: dict[str, str],
+    cancellable_order: CheckoutOrder,
+    monkeypatch: pytest.MonkeyPatch,
+    admin: bool,
+) -> None:
+    order = cancellable_order
+    owner_token = create_access_token(order.user_id, settings=settings)
+    request_headers = headers if admin else {"Authorization": f"Bearer {owner_token}"}
+    prefix = PREFIX if admin else "/api/v1"
+    path = f"{prefix}/orders/{order.id}/cancel"
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "commit", MagicMock(side_effect=SQLAlchemyError()))
+        failed = client.post(path, headers=request_headers)
+        assert failed.status_code == 500
+        assert isinstance(failed.json()["detail"], str)
+    db.refresh(order)
+    assert order.cancelled_at is None
+    assert order.paid is False
+    assert order.active is True
+    assert client.post(path, headers=request_headers).status_code == 200
+    db.refresh(order)
+    assert order.cancelled_at is not None

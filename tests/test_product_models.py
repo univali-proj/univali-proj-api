@@ -1,6 +1,7 @@
 import logging.config
 import os
 from collections.abc import Generator
+from datetime import UTC, datetime
 from pathlib import Path
 
 os.environ.setdefault("APP_ENV", "testing")
@@ -261,14 +262,39 @@ def test_migration_matches_models_and_preserves_users_on_downgrade(
             assert existing_order is not None
             assert existing_order.delivery is False
             assert existing_order.address is None
-        command.downgrade(config, "c56e83bde314")
+            assert existing_order.paid_at is None
+            assert existing_order.cancelled_at is None
+            existing_order.paid = True
+            existing_order.paid_at = datetime.now(UTC)
+            existing_order.cancelled_at = datetime.now(UTC)
+            session.commit()
+        command.downgrade(config, "e780a5df0536")
+        timestamp_columns = {
+            column["name"] for column in inspect(engine).get_columns("checkout_orders")
+        }
+        assert "paid_at" not in timestamp_columns
+        assert "cancelled_at" not in timestamp_columns
         with engine.connect() as connection:
             assert connection.execute(
-                text("SELECT COUNT(*) FROM checkout_orders WHERE id = 1")
-            ).scalar_one() == 1
+                text("SELECT paid FROM checkout_orders WHERE id = 1")
+            ).scalar_one()
+        command.upgrade(config, "head")
+        with Session(engine) as session:
+            migrated_order = session.get(CheckoutOrder, 1)
+            assert migrated_order is not None
+            assert migrated_order.paid is True
+            assert migrated_order.paid_at is None
+            assert migrated_order.cancelled_at is None
+        command.downgrade(config, "c56e83bde314")
+        with engine.connect() as connection:
+            assert (
+                connection.execute(
+                    text("SELECT COUNT(*) FROM checkout_orders WHERE id = 1")
+                ).scalar_one()
+                == 1
+            )
         columns = {
-            column["name"]
-            for column in inspect(engine).get_columns("checkout_orders")
+            column["name"] for column in inspect(engine).get_columns("checkout_orders")
         }
         assert "delivery" not in columns
         assert "address" not in columns

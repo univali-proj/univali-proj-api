@@ -114,6 +114,30 @@ conflitantes retornam `409`; falhas de banco retornam `500` e também permitem
 reentrega. O processamento deve acontecer somente após persistir a sessão e sua
 associação ao pedido.
 
+O primeiro evento que confirma pagamento também grava `paid_at` com a data/hora
+atual em UTC na mesma transação. Reentregas e outros eventos de sucesso não
+sobrescrevem essa data. `paid_at` e `cancelled_at` são campos anuláveis; a migração
+não inventa datas históricas para pedidos existentes.
+
+### Cancelamento de pedidos
+
+- `POST /api/v1/orders/{order_id}/cancel`: exige usuário autenticado e ativo,
+  dono do pedido. Pedidos inexistentes ou de outro usuário retornam `404`.
+- `POST /api/v1/admin/orders/{order_id}/cancel`: exige administrador ativo e
+  permite cancelar pedidos de qualquer usuário.
+
+Não envie corpo na requisição. Ambas as rotas retornam `200` com `id`, `paid`,
+`paid_at`, `cancelled_at` e `active`. As datas são ISO 8601 em UTC ou `null`.
+O primeiro cancelamento grava a data/hora atual em `cancelled_at`; chamadas
+repetidas preservam a data original.
+
+O cancelamento é um registro local: não altera `active`, `paid` ou `paid_at`,
+não expira sessões Stripe e não emite reembolsos. Pedidos pagos, não pagos,
+ativos ou inativos podem ser cancelados. A listagem e a contagem administrativa
+continuam considerando pedidos pagos e ativos, inclusive os cancelados.
+Marcar um pedido como inativo continua sendo uma ação administrativa separada;
+esta alteração não cria uma rota de finalização/inativação.
+
 ## Painel administrativo
 
 As rotas abaixo exigem autenticação com perfil de administrador e usam o
