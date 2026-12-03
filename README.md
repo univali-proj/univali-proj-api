@@ -152,8 +152,23 @@ O cancelamento é um registro local: não altera `active`, `paid` ou `paid_at`,
 não expira sessões Stripe e não emite reembolsos. Pedidos pagos, não pagos,
 ativos ou inativos podem ser cancelados. A listagem e a contagem administrativa
 continuam considerando pedidos pagos e ativos, inclusive os cancelados.
-Marcar um pedido como inativo continua sendo uma ação administrativa separada;
-esta alteração não cria uma rota de finalização/inativação.
+Marcar um pedido como inativo é uma ação administrativa separada.
+
+### Conclusão de pedidos
+
+`DELETE /api/v1/admin/orders/{order_id}` exige administrador ativo e marca o
+pedido como concluído ao definir `active=false`. O identificador no caminho é
+o `id` numérico, não o UUID. Não envie corpo na requisição.
+
+A resposta é `200` com `id`, `uuid`, `paid`, `paid_at`, `cancelled_at` e `active`.
+O registro é preservado; nenhum dado de pagamento ou cancelamento é alterado.
+Repetir a ação para um pedido já inativo retorna `200` novamente. Pedidos
+inexistentes retornam `404`; falhas de banco retornam `500`.
+
+Use esta ação após a conclusão administrativa do pedido, por exemplo após
+entrega ou resolução de um reembolso. Ela não realiza reembolso na Stripe,
+não expira sessões e não registra cancelamento. O pedido deixa a listagem e a
+contagem de pedidos pagos e ativos, inclusive buscas por UUID nessa listagem.
 
 ## Painel administrativo
 
@@ -162,6 +177,8 @@ prefixo `/api/v1/admin`:
 
 - `GET /orders/count`: quantidade de pedidos pagos e ativos.
 - `GET /orders`: pedidos pagos e ativos, do mais recente para o mais antigo.
+- `DELETE /orders/{order_id}`: conclui o pedido, definindo `active=false` sem
+  excluir o registro.
 - `GET /cake-sizes`, `/cake-flavors`, `/cake-decorations` e `/accompaniments`:
   catálogo, incluindo itens ativos e inativos.
 - `POST` nos quatro caminhos de catálogo: cria um item.

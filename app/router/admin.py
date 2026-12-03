@@ -30,7 +30,7 @@ from app.schemas.admin import (
 )
 from app.schemas.checkout_order import OrderStatus
 from app.services.admin_catalog import create_product, update_product
-from app.services.checkout_orders import cancel_order
+from app.services.checkout_orders import cancel_order, conclude_order
 
 DB = Annotated[Session, Depends(get_db)]
 PageNumber = Annotated[int, Query(ge=1, le=1_000_000)]
@@ -120,6 +120,16 @@ def paid_orders(
 @router.post("/orders/{order_id}/cancel", response_model=OrderStatus)
 def cancel_admin_order(order_id: int, db: DB) -> CheckoutOrder:
     return cancel_order(db, order_id)
+
+
+@router.delete(
+    "/orders/{order_id}",
+    response_model=OrderStatus,
+    summary="Conclui um pedido",
+    description="Marca o pedido como inativo, preservando o registro e os dados de pagamento.",
+)
+def conclude_admin_order(order_id: int, db: DB) -> CheckoutOrder:
+    return conclude_order(db, order_id)
 
 
 @router.get("/cake-sizes", response_model=Page[CatalogItem])

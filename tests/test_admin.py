@@ -110,6 +110,7 @@ def stripe_calls(monkeypatch: pytest.MonkeyPatch) -> dict[str, MagicMock]:
         ("GET", "/orders"),
         ("GET", "/orders/count"),
         ("POST", "/orders/1/cancel"),
+        ("DELETE", "/orders/1"),
         *[("GET", path) for path, _ in CATALOG],
         *[("POST", path) for path, _ in CATALOG],
         *[("PUT", f"{path}/1") for path, _ in CATALOG],
@@ -693,3 +694,94 @@ def test_cancellation_commit_failure_rolls_back_and_allows_retry(
     assert client.post(path, headers=request_headers).status_code == 200
     db.refresh(order)
     assert order.cancelled_at is not None
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_conclusion_keeps_order_history_and_removes_it_from_active_orders(
+    client: TestClient,
+    db: Session,
+    headers: dict[str, str],
+    cancellable_order: CheckoutOrder,
+    cancelled: bool,
+) -> None:
+    order = cancellable_order
+    order_uuid = uuid4()
+    payment_time = datetime.now(UTC) - timedelta(days=1)
+    cancellation_time = datetime.now(UTC) if cancelled else None
+    order.uuid = order_uuid
+    order.paid = True
+    order.paid_at = payment_time
+    order.cancelled_at = cancellation_time
+    db.commit()
+    assert client.get(PREFIX + "/orders/count", headers=headers).json()["count"] == 1
+    path = f"{PREFIX}/orders/{order.id}"
+    response = client.delete(path, headers=headers)
+    assert response.status_code == 200
+    result = response.json()
+    assert result["id"] == order.id
+    assert result["active"] is False
+    assert result["paid"] is True
+    assert UUID(result["uuid"]) == order_uuid
+    assert datetime.fromisoformat(result["paid_at"]) == payment_time
+    if cancellation_time is None:
+        assert result["cancelled_at"] is None
+    else:
+        assert datetime.fromisoformat(result["cancelled_at"]) == cancellation_time
+    assert client.delete(path, headers=headers).status_code == 200
+    with Session(db.get_bind()) as persisted_db:
+        persisted = persisted_db.get(CheckoutOrder, order.id)
+        assert persisted is not None
+        assert persisted.active is False
+        assert persisted.paid is True
+        assert persisted.uuid == order_uuid
+        assert persisted.paid_at is not None
+        assert persisted.paid_at.replace(tzinfo=UTC) == payment_time
+        if cancellation_time is None:
+            assert persisted.cancelled_at is None
+        else:
+            assert persisted.cancelled_at is not None
+            assert persisted.cancelled_at.replace(tzinfo=UTC) == cancellation_time
+    listing = client.get(
+        PREFIX + "/orders", headers=headers, params={"filter": str(order_uuid)}
+    ).json()
+    assert listing["total"] == 0
+    assert not listing["items"]
+    assert client.get(PREFIX + "/orders", headers=headers).json()["total"] == 0
+    assert client.get(PREFIX + "/orders/count", headers=headers).json()["count"] == 0
+
+
+def test_conclusion_reports_missing_order_and_invalid_id(
+    client: TestClient, headers: dict[str, str], cancellable_order: CheckoutOrder
+) -> None:
+    assert (
+        client.delete(
+            f"{PREFIX}/orders/{cancellable_order.id + 1}", headers=headers
+        ).status_code
+        == 404
+    )
+    invalid = client.delete(f"{PREFIX}/orders/{uuid4()}", headers=headers)
+    assert invalid.status_code == 422
+    assert isinstance(invalid.json()["detail"], str)
+
+
+def test_conclusion_commit_failure_preserves_activity_and_allows_retry(
+    client: TestClient,
+    db: Session,
+    headers: dict[str, str],
+    cancellable_order: CheckoutOrder,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    order = cancellable_order
+    path = f"{PREFIX}/orders/{order.id}"
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "commit", MagicMock(side_effect=SQLAlchemyError()))
+        failed = client.delete(path, headers=headers)
+        assert failed.status_code == 500
+        assert isinstance(failed.json()["detail"], str)
+    db.refresh(order)
+    assert order.active is True
+    assert order.paid is False
+    assert order.cancelled_at is None
+    assert client.delete(path, headers=headers).status_code == 200
+    db.refresh(order)
+    assert order.active is False
