@@ -214,6 +214,18 @@ excluídos quando um dos limites é informado. A data inicial posterior à final
 retorna `422`. `filter` recebe o UUID exato do pedido. Os filtros podem ser
 combinados; sem eles, todos os registros são listados.
 
+`GET /api/v1/admin/finance-records/download` exige administrador ativo e retorna
+um PDF para download com **todos** os registros correspondentes aos mesmos
+filtros `from`, `to` e `filter`, sem paginação. O relatório mostra o e-mail do
+cliente, a data de pagamento em UTC e o valor em reais com `+` para pagamentos
+ou `-` para reembolsos, além dos totais de pagamentos, reembolsos e líquido
+(pagamentos menos reembolsos). Quando ausente, a data é indicada como não
+informada. O subtítulo mostra o período solicitado, usando `Início` ou `Presente`
+para limites ausentes e `Todo o período` quando nenhum é fornecido.
+O PDF é gerado localmente; o logo e o
+modelo HTML fazem parte da aplicação, sem enviar os dados a serviços externos.
+Datas inválidas, intervalo invertido ou UUID inválido retornam `422`.
+
 Não existem rotas genéricas de criação, edição ou exclusão de
 registros financeiros. A migração cria a tabela sem inventar registros para
 pagamentos antigos. Pedidos já pagos sem registro financeiro não podem receber
@@ -229,6 +241,8 @@ prefixo `/api/v1/admin`:
 - `GET /orders`: pedidos pagos e ativos, do mais recente para o mais antigo.
 - `GET /finance-records`: pagamentos e reembolsos por ID decrescente, com
   paginação e sem filtrar pelo estado do pedido.
+- `GET /finance-records/download`: PDF com todos os registros financeiros
+  correspondentes aos filtros de data de pagamento e UUID.
 - `DELETE /orders/{order_id}`: conclui o pedido, definindo `active=false` sem
   excluir o registro.
 - `POST /orders/{order_id}/refund`: registra um único reembolso financeiro de

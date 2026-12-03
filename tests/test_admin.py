@@ -1,7 +1,12 @@
 import os
+import re
 from collections.abc import Generator
 from datetime import UTC, datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
+from email.message import Message
+from io import BytesIO
+import mimetypes
 from pathlib import Path
 from threading import Barrier
 from unittest.mock import MagicMock
@@ -15,6 +20,9 @@ import pytest
 import stripe
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from jinja2 import TemplateNotFound
+from pypdf import PdfReader
+from pypdf.generic import ContentStream
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.engine import URL
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -35,6 +43,7 @@ from app.models.product import (
 )
 from app.models.user import User, UserRole
 from app.services.finance_records import record_refund
+from app.services.finance_report import templates as finance_templates
 
 PREFIX = "/api/v1/admin"
 SECRET = "test-secret-key-with-at-least-32-bytes"
@@ -117,6 +126,7 @@ def stripe_calls(monkeypatch: pytest.MonkeyPatch) -> dict[str, MagicMock]:
         ("GET", "/orders"),
         ("GET", "/orders/count"),
         ("GET", "/finance-records"),
+        ("GET", "/finance-records/download"),
         ("POST", "/orders/1/cancel"),
         ("DELETE", "/orders/1"),
         ("POST", "/orders/1/refund"),
@@ -983,6 +993,174 @@ def test_finance_records_reject_invalid_filters(
         ).status_code
         == 422
     )
+
+
+def test_finance_report_exports_all_matching_records_and_totals(
+    client: TestClient,
+    db: Session,
+    headers: dict[str, str],
+    cancellable_order: CheckoutOrder,
+    recorded_payment: FinanceRecord,
+) -> None:
+    cancellable_order.uuid = uuid4()
+    cancellable_order.paid_at = datetime(2026, 12, 1, tzinfo=UTC)
+    other_orders = [
+        CheckoutOrder(
+            user=User(
+                name="Customer",
+                email=f"customer-{index}@example.com",
+                password="hash",
+            ),
+            cake_size=cancellable_order.cake_size,
+            cake_flavor=cancellable_order.cake_flavor,
+            paid=True,
+            paid_at=datetime(2026, 12, 2, tzinfo=UTC),
+            uuid=uuid4(),
+        )
+        for index in range(103)
+    ]
+    db.add_all(other_orders)
+    db.flush()
+    payments = [
+        FinanceRecord(
+            checkout_order_id=order.id,
+            amount=101 + index,
+            stripe_session_id=f"cs_{uuid4().hex}",
+        )
+        for index, order in enumerate(other_orders)
+    ]
+    refund = FinanceRecord(
+        checkout_order_id=cancellable_order.id, amount=345, refund=True
+    )
+    db.add_all([*payments, refund])
+    db.commit()
+
+    path = PREFIX + "/finance-records/download"
+    response = client.get(path, headers=headers)
+    assert response.status_code == 200
+    assert response.headers["content-type"] == mimetypes.guess_type("report.pdf")[0]
+    headers_message = Message()
+    headers_message["Content-Disposition"] = response.headers["content-disposition"]
+    assert headers_message.get_content_disposition()
+    assert Path(
+        headers_message.get_filename() or ""
+    ).suffix == mimetypes.guess_extension(response.headers["content-type"])
+    pdf = PdfReader(BytesIO(response.content))
+    assert len(pdf.pages) > 1
+    assert pdf.pages[0].images
+    colors = [
+        tuple(float(value) for value in operands)
+        for operands, operator in ContentStream(
+            pdf.pages[0].get_contents(), pdf
+        ).operations
+        if operator == b"rg" and len(operands) == 3
+    ]
+    canvas = (255, 253, 250)
+    secondary = (214, 204, 162)
+    stripe = tuple(
+        (0.8 * base + 0.2 * accent) / 255 for base, accent in zip(canvas, secondary)
+    )
+    assert any(
+        all(abs(actual - target) < 0.01 for actual, target in zip(color, stripe))
+        for color in colors
+    )
+    text = "\n".join(page.extract_text() for page in pdf.pages)
+    assert text.count(cancellable_order.user.email) == 2
+    assert all(text.count(order.user.email) == 1 for order in other_orders)
+    signed_amounts = [
+        (-1 if sign == "-" else 1) * Decimal(value.replace(".", "").replace(",", "."))
+        for sign, value in re.findall(r"([+-])\s+([\d.]+,\d{2})", text)
+    ]
+    expected_amounts = [
+        Decimal(recorded_payment.amount) / 100,
+        *(Decimal(payment.amount) / 100 for payment in payments),
+        -Decimal(refund.amount) / 100,
+    ]
+    assert sorted(signed_amounts) == sorted(expected_amounts)
+    amounts = [
+        Decimal(value.replace(".", "").replace(",", "."))
+        for value in re.findall(r"R\$\s*([\d.]+,\d{2})", text)
+    ]
+    payment_total = (
+        Decimal(recorded_payment.amount + sum(p.amount for p in payments)) / 100
+    )
+    refund_total = Decimal(refund.amount) / 100
+    assert amounts[-3:] == [payment_total, refund_total, payment_total - refund_total]
+
+    filters = {
+        "from": "2026-12-01",
+        "to": "2026-12-01",
+        "filter": str(cancellable_order.uuid),
+    }
+    listed = client.get(PREFIX + "/finance-records", headers=headers, params=filters)
+    filtered = client.get(path, headers=headers, params=filters)
+    assert listed.status_code == filtered.status_code == 200
+    filtered_text = "\n".join(
+        page.extract_text() for page in PdfReader(BytesIO(filtered.content)).pages
+    )
+    assert (
+        filtered_text.count(cancellable_order.user.email) == listed.json()["total"] == 2
+    )
+    assert all(order.user.email not in filtered_text for order in other_orders)
+    assert datetime.fromisoformat(filters["from"]).strftime("%d/%m/%Y") in filtered_text
+    filtered_amounts = [
+        Decimal(value.replace(".", "").replace(",", "."))
+        for value in re.findall(r"R\$\s*([\d.]+,\d{2})", filtered_text)
+    ]
+    target_payment = Decimal(recorded_payment.amount) / 100
+    assert filtered_amounts[-3:] == [
+        target_payment,
+        refund_total,
+        target_payment - refund_total,
+    ]
+
+
+def test_finance_report_handles_empty_results_and_render_failure(
+    client: TestClient, headers: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = PREFIX + "/finance-records/download"
+    empty = client.get(path, headers=headers, params={"filter": str(uuid4())})
+    assert empty.status_code == 200
+    assert len(PdfReader(BytesIO(empty.content)).pages) > 0
+    assert (
+        client.get(
+            path, headers=headers, params={"from": "2026-12-04", "to": "2026-12-03"}
+        ).status_code
+        == 422
+    )
+    monkeypatch.setattr(
+        finance_templates,
+        "get_template",
+        MagicMock(side_effect=TemplateNotFound("missing")),
+    )
+    assert client.get(path, headers=headers).status_code == 500
+
+
+def test_finance_report_subtitle_represents_each_date_bound(
+    client: TestClient, headers: dict[str, str]
+) -> None:
+    start = datetime(2026, 1, 2)
+    end = datetime(2026, 12, 3)
+    params = [
+        {},
+        {"from": start.date().isoformat()},
+        {"to": end.date().isoformat()},
+        {"from": start.date().isoformat(), "to": end.date().isoformat()},
+    ]
+    subtitles = []
+    for query in params:
+        response = client.get(
+            PREFIX + "/finance-records/download", headers=headers, params=query
+        )
+        assert response.status_code == 200
+        subtitles.append(
+            PdfReader(BytesIO(response.content)).pages[0].extract_text().splitlines()[1]
+        )
+    assert len(set(subtitles)) == len(params)
+    assert start.strftime("%d/%m/%Y") in subtitles[1]
+    assert end.strftime("%d/%m/%Y") in subtitles[2]
+    assert start.strftime("%d/%m/%Y") in subtitles[3]
+    assert end.strftime("%d/%m/%Y") in subtitles[3]
 
 
 @pytest.mark.parametrize("full_refund", [False, True])

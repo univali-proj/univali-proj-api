@@ -1,4 +1,6 @@
 import logging
+from datetime import UTC, date, datetime, time
+from uuid import UUID
 
 from fastapi import HTTPException, status
 from sqlalchemy import select
@@ -6,11 +8,34 @@ from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
+from sqlalchemy.sql import ColumnElement
 
 from app.models.finance_record import FinanceRecord
 from app.models.product import CheckoutOrder
 
 logger = logging.getLogger(__name__)
+
+
+def finance_record_filters(
+    date_from: date | None, date_to: date | None, order_uuid: UUID | None
+) -> list[ColumnElement[bool]]:
+    if date_from is not None and date_to is not None and date_from > date_to:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="A data inicial não pode ser posterior à data final.",
+        )
+    filters: list[ColumnElement[bool]] = []
+    if date_from is not None:
+        filters.append(
+            CheckoutOrder.paid_at >= datetime.combine(date_from, time.min, tzinfo=UTC)
+        )
+    if date_to is not None:
+        filters.append(
+            CheckoutOrder.paid_at <= datetime.combine(date_to, time.max, tzinfo=UTC)
+        )
+    if order_uuid is not None:
+        filters.append(CheckoutOrder.uuid == order_uuid)
+    return filters
 
 
 def record_payment(db: Session, order_id: int, session_id: str, amount: int) -> None:

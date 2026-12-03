@@ -1,9 +1,10 @@
-from datetime import UTC, date, datetime, time
+from datetime import date
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import Response
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, joinedload
@@ -34,7 +35,8 @@ from app.schemas.checkout_order import OrderStatus
 from app.schemas.finance_record import FinanceRecordResponse, RefundRequest
 from app.services.admin_catalog import create_product, update_product
 from app.services.checkout_orders import cancel_order, conclude_order
-from app.services.finance_records import record_refund
+from app.services.finance_records import finance_record_filters, record_refund
+from app.services.finance_report import render_finance_report
 
 DB = Annotated[Session, Depends(get_db)]
 PageNumber = Annotated[int, Query(ge=1, le=1_000_000)]
@@ -95,22 +97,7 @@ def list_finance_records(
     date_to: Annotated[date | None, Query(alias="to")] = None,
     order_uuid: Annotated[UUID | None, Query(alias="filter")] = None,
 ) -> Page[FinanceRecordResponse]:
-    if date_from is not None and date_to is not None and date_from > date_to:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="A data inicial não pode ser posterior à data final.",
-        )
-    filters: list[ColumnElement[bool]] = []
-    if date_from is not None:
-        filters.append(
-            CheckoutOrder.paid_at >= datetime.combine(date_from, time.min, tzinfo=UTC)
-        )
-    if date_to is not None:
-        filters.append(
-            CheckoutOrder.paid_at <= datetime.combine(date_to, time.max, tzinfo=UTC)
-        )
-    if order_uuid is not None:
-        filters.append(CheckoutOrder.uuid == order_uuid)
+    filters = finance_record_filters(date_from, date_to, order_uuid)
     total = (
         db.scalar(
             select(func.count())
@@ -134,6 +121,36 @@ def list_finance_records(
         total=total,
         page=page,
         page_size=page_size,
+    )
+
+
+@router.get(
+    "/finance-records/download",
+    response_class=Response,
+    responses={200: {"content": {"application/pdf": {}}}},
+    summary="Baixa o relatório financeiro em PDF",
+)
+def download_finance_records(
+    db: DB,
+    date_from: Annotated[date | None, Query(alias="from")] = None,
+    date_to: Annotated[date | None, Query(alias="to")] = None,
+    order_uuid: Annotated[UUID | None, Query(alias="filter")] = None,
+) -> Response:
+    filters = finance_record_filters(date_from, date_to, order_uuid)
+    records = db.scalars(
+        select(FinanceRecord)
+        .join(FinanceRecord.order)
+        .options(joinedload(FinanceRecord.order).joinedload(CheckoutOrder.user))
+        .where(*filters)
+        .order_by(FinanceRecord.id.desc())
+    ).all()
+    return Response(
+        content=render_finance_report(records, date_from, date_to),
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": 'attachment; filename="registros-financeiros.pdf"',
+            "Cache-Control": "no-store",
+        },
     )
 
 
