@@ -87,6 +87,192 @@ cliente é conhecido, ele também é registrado.
 
 Documentação da API: https://docs.stripe.com/api
 
+### Webhook de pagamentos
+
+Configure `STRIPE_WEBHOOK_SECRET` com o segredo de assinatura do endpoint Stripe
+(`whsec_...`), diferente de `STRIPE_SECRET_KEY`, e aplique `alembic upgrade head`.
+Cadastre `POST /api/v1/stripe/event` como destino de eventos no painel Stripe.
+O endpoint não usa JWT: exige a assinatura `Stripe-Signature` sobre o corpo
+original da requisição.
+
+Os eventos `checkout.session.completed` e
+`checkout.session.async_payment_succeeded` marcam o pedido como pago somente
+quando a sessão está no modo `payment` e seu `payment_status` é `paid`.
+O pedido pode ser encontrado pelo ID da sessão atual ou por uma tentativa
+anterior registrada. O webhook não modifica `active` e registra o pagamento em
+um `FinanceRecord`, junto com a atualização do pedido e o recibo do evento.
+O valor é o `amount_total` da sessão assinada, em BRL, nunca a soma dos preços
+atuais do catálogo.
+
+Eventos duplicados e tipos sem handler retornam `200` sem corpo. O registro
+mínimo do evento e a alteração do pedido são confirmados juntos, com proteção
+contra entregas concorrentes. Não são armazenados payloads nem dados pessoais
+na tabela de eventos.
+
+Assinaturas e payloads inválidos retornam `400`; configuração ausente retorna
+`503`. Uma sessão paga sem pedido associado retorna `404`, e o evento não é
+registrado, permitindo reentrega após salvar a associação. Associações
+conflitantes retornam `409`; falhas de banco retornam `500` e também permitem
+reentrega. O processamento deve acontecer somente após persistir a sessão e sua
+associação ao pedido.
+
+O primeiro evento que confirma pagamento também grava `paid_at` com a data/hora
+atual em UTC na mesma transação. Reentregas e outros eventos de sucesso não
+sobrescrevem essa data. `paid_at` e `cancelled_at` são campos anuláveis; a migração
+não inventa datas históricas para pedidos existentes.
+
+O primeiro evento que confirma pagamento também atribui um UUID aleatório v4
+ao pedido, na mesma transação. O campo `uuid` tem uma restrição de unicidade e
+não muda em reentregas ou eventos posteriores. A migração atribui UUIDs aos
+pedidos já pagos; pedidos não pagos permanecem com `uuid=null` até o pagamento.
+As respostas de pedidos, incluindo cancelamento, expõem `uuid` como uma string
+UUID ou `null`.
+
+`GET /api/v1/admin/orders` aceita `filter=<uuid>` opcional para buscar um UUID
+exato, mantendo os filtros de pedidos pagos e ativos e a paginação. `total`
+reflete essa busca; a rota `/orders/count` continua sendo a contagem global de
+pedidos pagos e ativos. UUIDs inexistentes retornam uma lista vazia; filtros
+inválidos retornam `422`. Não existe ainda uma rota GET de pedidos do cliente.
+
+O UUID dificulta adivinhar referências, mas não substitui autenticação nem
+verificação de propriedade. O registro de reembolso exige administrador.
+Uma futura ação de reembolso solicitada pelo cliente deverá validar que ele é
+dono do pedido; conhecer o UUID não autoriza o reembolso.
+
+### Cancelamento de pedidos
+
+- `POST /api/v1/orders/{order_id}/cancel`: exige usuário autenticado e ativo,
+  dono do pedido. Pedidos inexistentes ou de outro usuário retornam `404`.
+- `POST /api/v1/admin/orders/{order_id}/cancel`: exige administrador ativo e
+  permite cancelar pedidos de qualquer usuário.
+
+Não envie corpo na requisição. Ambas as rotas retornam `200` com `id`, `uuid`, `paid`,
+`paid_at`, `cancelled_at` e `active`. As datas são ISO 8601 em UTC ou `null`.
+O primeiro cancelamento grava a data/hora atual em `cancelled_at`; chamadas
+repetidas preservam a data original.
+
+O cancelamento é um registro local: não altera `active`, `paid` ou `paid_at`,
+não expira sessões Stripe e não emite reembolsos. Pedidos pagos, não pagos,
+ativos ou inativos podem ser cancelados. A listagem e a contagem administrativa
+continuam considerando pedidos pagos e ativos, inclusive os cancelados.
+Marcar um pedido como inativo é uma ação administrativa separada.
+
+### Conclusão de pedidos
+
+`DELETE /api/v1/admin/orders/{order_id}` exige administrador ativo e marca o
+pedido como concluído ao definir `active=false`. O identificador no caminho é
+o `id` numérico, não o UUID. Não envie corpo na requisição.
+
+A resposta é `200` com `id`, `uuid`, `paid`, `paid_at`, `cancelled_at` e `active`.
+O registro é preservado; nenhum dado de pagamento ou cancelamento é alterado.
+Repetir a ação para um pedido já inativo retorna `200` novamente. Pedidos
+inexistentes retornam `404`; falhas de banco retornam `500`.
+
+Use esta ação após a conclusão administrativa do pedido, por exemplo após
+entrega ou resolução de um reembolso. Ela não realiza reembolso na Stripe,
+não expira sessões e não registra cancelamento. O pedido deixa a listagem e a
+contagem de pedidos pagos e ativos, inclusive buscas por UUID nessa listagem.
+
+### Registros financeiros
+
+Um `FinanceRecord` contém um ID único, `checkout_order_id`, `amount` em centavos
+BRL e `refund` (padrão `false`). O pagamento guarda internamente o ID da sessão
+Stripe. Cada pedido permite no máximo um registro de pagamento e um de
+reembolso, com restrição de unicidade no banco.
+
+O registro de pagamento usa o `amount_total` da sessão Stripe paga. Eventos
+duplicados ou distintos sobre a mesma sessão e o mesmo valor não criam outro
+registro. Uma segunda sessão paga para o mesmo pedido, ou um valor conflitante,
+retorna `409` e exige investigação; o histórico financeiro não é sobrescrito.
+Valores ausentes, inválidos ou em outra moeda retornam `400` no webhook.
+
+`POST /api/v1/admin/orders/{order_id}/refund` exige administrador ativo e
+recebe `{"amount": 6000}`. O valor deve ser um inteiro positivo, em centavos,
+não maior que o pagamento registrado. O pedido precisa ter `cancelled_at`
+preenchido e um registro financeiro de pagamento.
+
+A ação somente registra um reembolso já realizado externamente; não chama a
+Stripe nem altera `paid`, `paid_at`, `active`, `cancelled_at` ou o UUID do pedido.
+Retorna `201` com `id`, `checkout_order_id`, `checkout_order_uuid`, `amount` e
+`refund=true`. O UUID é obtido do pedido e pode ser `null` em registros legados.
+Só é permitido um reembolso por pedido, mesmo parcial: novas tentativas
+retornam `409`, inclusive se repetirem o valor original.
+
+`GET /api/v1/admin/finance-records` exige administrador ativo e lista pagamentos
+e reembolsos por ID decrescente, incluindo pedidos cancelados ou concluídos.
+Aceita `page` (padrão `1`, de `1` a `1000000`) e `page_size` (padrão `20`, de
+`1` a `100`). Retorna `items`, `total`, `page` e `page_size`; cada item contém
+`id`, `checkout_order_id`, `checkout_order_uuid`, `amount` e `refund`, sem o ID
+interno da sessão Stripe. O UUID vem do pedido e pode ser `null`.
+`total` conta todos os registros que correspondem aos filtros, não apenas a
+página atual.
+
+Os filtros opcionais `from` e `to` recebem datas `YYYY-MM-DD` inclusivas em UTC
+e usam o `paid_at` do pedido tanto para pagamentos quanto para reembolsos, não
+a data do reembolso. Pedidos sem `paid_at` aparecem sem filtro de data, mas são
+excluídos quando um dos limites é informado. A data inicial posterior à final
+retorna `422`. `filter` recebe o UUID exato do pedido. Os filtros podem ser
+combinados; sem eles, todos os registros são listados.
+
+`GET /api/v1/admin/finance-records/download` exige administrador ativo e retorna
+um PDF para download com **todos** os registros correspondentes aos mesmos
+filtros `from`, `to` e `filter`, sem paginação. O relatório mostra o e-mail do
+cliente, a data de pagamento em UTC e o valor em reais com `+` para pagamentos
+ou `-` para reembolsos, além dos totais de pagamentos, reembolsos e líquido
+(pagamentos menos reembolsos). Quando ausente, a data é indicada como não
+informada. O subtítulo mostra o período solicitado, usando `Início` ou `Presente`
+para limites ausentes e `Todo o período` quando nenhum é fornecido.
+O PDF é gerado localmente; o logo e o
+modelo HTML fazem parte da aplicação, sem enviar os dados a serviços externos.
+Datas inválidas, intervalo invertido ou UUID inválido retornam `422`.
+
+Não existem rotas genéricas de criação, edição ou exclusão de
+registros financeiros. A migração cria a tabela sem inventar registros para
+pagamentos antigos. Pedidos já pagos sem registro financeiro não podem receber
+um registro de reembolso por esta ação. Aplique `alembic upgrade head` antes
+de processar novos pagamentos.
+
+## Painel administrativo
+
+As rotas abaixo exigem autenticação com perfil de administrador e usam o
+prefixo `/api/v1/admin`:
+
+- `GET /orders/count`: quantidade de pedidos pagos e ativos.
+- `GET /orders`: pedidos pagos e ativos, do mais recente para o mais antigo.
+- `GET /finance-records`: pagamentos e reembolsos por ID decrescente, com
+  paginação e sem filtrar pelo estado do pedido.
+- `GET /finance-records/download`: PDF com todos os registros financeiros
+  correspondentes aos filtros de data de pagamento e UUID.
+- `DELETE /orders/{order_id}`: conclui o pedido, definindo `active=false` sem
+  excluir o registro.
+- `POST /orders/{order_id}/refund`: registra um único reembolso financeiro de
+  pedido cancelado, sem realizar a transferência pela Stripe.
+- `GET /cake-sizes`, `/cake-flavors`, `/cake-decorations` e `/accompaniments`:
+  catálogo, incluindo itens ativos e inativos.
+- `POST` nos quatro caminhos de catálogo: cria um item.
+- `PUT` nos mesmos caminhos com `/{id}`: atualiza os campos informados;
+  campos omitidos ou `null` são ignorados.
+
+As listas aceitam `page` (padrão `1`) e `page_size` (padrão `20`, máximo
+`100`) e retornam `items`, `total`, `page` e `page_size`. O sabor é local e
+não tem preço: o campo `price` da resposta é `null`. Tamanhos, decorações e
+acompanhamentos recebem `name` e `price` em centavos no `POST`; `active` é
+opcional. No `PUT`, `name`, `price` e `active` são opcionais. Para sabores,
+envie apenas `name` e, opcionalmente, `active`.
+
+O cadastro dos itens com preço cria um Produto e um Preço na Stripe antes de
+salvá-los no banco. Ao alterar um preço, a API cria um novo Preço na Stripe e
+mantém apenas o atual no banco; o preço anterior não é arquivado ou excluído,
+para não interferir em sessões existentes. O nome e o estado ativo do produto
+também são sincronizados com a Stripe.
+
+Falhas da Stripe impedem o salvamento local. Falhas de comunicação podem deixar
+o resultado remoto incerto, e falhas ao confirmar a transação do banco podem
+deixar diferenças entre o banco e a Stripe. Nesses casos, verifique os logs e o
+catálogo antes de repetir a operação. No desenvolvimento local, operações que
+exigem comunicação com a Stripe precisam de uma chave válida; sabores
+continuam locais.
+
 # Alembic
 
 Para as migrações do banco de dados, usamos o Alembic. Certifique-se de usar `alembic upgrade head` para que seu banco esteja na versão mais recente. As migrações estão localizadas em `alembic/versions`.

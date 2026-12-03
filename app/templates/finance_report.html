@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="pt-br">
+<head>
+  <meta charset="utf-8">
+  <style>
+    @page { size: a4; margin: 18mm 15mm; }
+    body { font-family: Helvetica, sans-serif; color: #36090B; font-size: 10pt; }
+    .header { width: 100%; border-bottom: 1px solid #DED5CD; margin-bottom: 12px; }
+    .header td { vertical-align: middle; padding: 0 0 8px; }
+    .header .logo { width: 25%; }
+    .header .title { width: 50%; text-align: center; font-size: 19pt; font-weight: bold; }
+    .header .period { color: #765457; font-size: 10pt; font-weight: normal; }
+    .header .spacer { width: 25%; }
+    .records { width: 100%; }
+    .records th { background-color: #FAF9F2; color: #765457; font-size: 9pt; text-align: left; }
+    .records td, .records th { padding: 6px 5px 4px; border-bottom: 1px solid #EDE7E0; }
+    .records td.amount, .records th.amount { text-align: right; }
+    .totals { width: 100%; margin-top: 12px; }
+    .totals td { padding: 3px 5px; text-align: right; }
+    .totals .label { font-weight: bold; }
+  </style>
+</head>
+<body>
+  <table class="header">
+    <tr>
+      <td class="logo"><img src="data:image/png;base64,{{ logo }}" width="125" /></td>
+      <td class="title">Registro financeiro<br /><span class="period">{{ period }}</span></td>
+      <td class="spacer"></td>
+    </tr>
+  </table>
+  <table class="records" repeat="1">
+    <thead>
+      <tr>
+        <th width="48%">Usuário</th>
+        <th width="30%">Pagamento (UTC)</th>
+        <th class="amount" width="22%">Valor</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for record in records %}
+      {% set background = '#FFFDFA' if loop.index0 is even else '#F7F3E8' %}
+      <tr>
+        <td style="background-color: {{ background }}">{{ record.order.user.email }}</td>
+        <td style="background-color: {{ background }}">{{ payment_date(record.order.paid_at) }}</td>
+        <td class="amount" style="background-color: {{ background }}">{{ '-' if record.refund else '+' }} {{ amount(record.amount) }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="3">Nenhum registro financeiro encontrado.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <table class="totals">
+    <tr><td class="label">Total de pagamentos</td><td width="22%">{{ brl(payments) }}</td></tr>
+    <tr><td class="label">Total de reembolsos</td><td>{{ brl(refunds) }}</td></tr>
+    <tr><td class="label">Total líquido</td><td>{{ brl(net) }}</td></tr>
+  </table>
+</body>
+</html>
