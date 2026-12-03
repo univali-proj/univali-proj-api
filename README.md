@@ -132,7 +132,7 @@ UUID ou `null`.
 exato, mantendo os filtros de pedidos pagos e ativos e a paginação. `total`
 reflete essa busca; a rota `/orders/count` continua sendo a contagem global de
 pedidos pagos e ativos. UUIDs inexistentes retornam uma lista vazia; filtros
-inválidos retornam `422`. Não existe ainda uma rota GET de pedidos do cliente.
+inválidos retornam `422`.
 
 O UUID dificulta adivinhar referências, mas não substitui autenticação nem
 verificação de propriedade. O registro de reembolso exige administrador.
@@ -250,6 +250,50 @@ quantidade do acompanhamento, entrega e endereço; não inclui IDs Stripe.
 Todas essas rotas aceitam `page` (padrão `1`, entre `1` e `1000000`) e
 `page_size` (padrão `20`, entre `1` e `100`) e retornam `items`, `total`,
 `page` e `page_size`. `total` considera os filtros antes da paginação.
+
+`POST /api/v1/checkout` cria um pedido para o usuário autenticado. Informe
+`cake_size_id` e `cake_flavor_id`; `cake_decoration_id`, `accompaniment_id`,
+`accompaniment_quantity`, `delivery` e `address` são opcionais. Acompanhamento
+e quantidade positiva devem ser informados juntos; entrega exige endereço não
+nulo. As seleções devem estar ativas e os itens com preço devem ter um preço
+local ativo. A ação não cria sessão Stripe.
+
+`PUT /api/v1/checkout/{id}` atualiza parcialmente um pedido próprio, ativo,
+não pago e não cancelado, sem sessão atual ou anterior. Campos omitidos não
+mudam; decoração, acompanhamento e endereço aceitam `null` para remoção.
+Ao remover acompanhamento, a quantidade também é removida se omitida. Novas
+seleções precisam estar disponíveis; seleções existentes não são revalidadas.
+
+`DELETE /api/v1/checkout/{id}` exclui permanentemente um pedido próprio não
+pago, sem sessão atual ou anterior e sem registro financeiro. Pedidos pagos ou
+com sessão não podem ser excluídos. O cancelamento continua em
+`POST /api/v1/orders/{id}/cancel`, sem inativar o pedido nem efetuar reembolso.
+
+### Sessão de pagamento
+
+Configure `FRONTEND_URL` com a URL de retorno do carrinho e aplique
+`alembic upgrade head`. O mesmo endereço é usado para sucesso e cancelamento;
+em desenvolvimento local, o valor é `http://localhost:4200/user/cart`.
+
+`POST /api/v1/checkout-session` exige usuário ativo autenticado e recebe
+`{"checkout_order_id": 1}`. Retorna `200` com `{"url": "..."}`, para
+redirecionar o cliente à Stripe. O pedido deve pertencer ao usuário, estar
+ativo, não pago e não cancelado. O cliente Stripe e as seleções do catálogo
+devem estar disponíveis; o total deve ser positivo. Os preços e quantidades
+são obtidos do servidor, nunca da requisição.
+
+Uma sessão aberta é reutilizada. Uma sessão expirada permite outra tentativa
+com os preços ativos atuais; sessões concluídas com pagamento pendente bloqueiam
+novas tentativas. O pagamento só é confirmado pelo webhook. Cancelar o pedido
+localmente não expira uma sessão Stripe que já esteja aberta.
+
+Uma reserva persistida e uma chave de idempotência protegem contra pagamentos
+duplicados quando a resposta da Stripe ou a gravação no banco falham. Nesse
+caso, edição e exclusão do pedido ficam bloqueadas; uma nova chamada tenta
+recuperar a mesma sessão com os mesmos parâmetros. Após 23 horas sem resolução,
+ou em caso de sessões conflitantes, a operação retorna `409` e exige
+reconciliação manual com a Stripe antes de qualquer intervenção na reserva.
+Não remova a reserva sem verificar se existe uma sessão ou pagamento associado.
 
 ## Painel administrativo
 
