@@ -78,7 +78,9 @@ def client(
     test_settings: Settings,
     db_session: Session,
     stripe_customer_create: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> Generator[TestClient]:
+    monkeypatch.setattr("app.main.initialize_admin", lambda _settings: None)
     app = create_app(test_settings)
 
     def override_get_db() -> Generator[Session]:

@@ -78,7 +78,10 @@ def settings() -> Settings:
 
 
 @pytest.fixture()
-def client(db: Session, settings: Settings) -> Generator[TestClient]:
+def client(
+    db: Session, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> Generator[TestClient]:
+    monkeypatch.setattr("app.main.initialize_admin", lambda _settings: None)
     app = create_app(settings)
 
     def override_db() -> Generator[Session]:

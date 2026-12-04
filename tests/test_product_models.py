@@ -244,6 +244,12 @@ def test_migration_matches_models_and_preserves_users_on_downgrade(
         with engine.begin() as connection:
             connection.execute(
                 text(
+                    "INSERT INTO users (id, name, email, password, active, role) "
+                    "VALUES (0, 'Admin', 'admin@example.com', 'hash', true, 'admin')"
+                )
+            )
+            connection.execute(
+                text(
                     "INSERT INTO cake_sizes (id, name, stripe_id) "
                     "VALUES (1, 'Size', 'prod_size')"
                 )
