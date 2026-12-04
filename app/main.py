@@ -6,8 +6,11 @@ import stripe
 from fastapi import FastAPI
 from fastapi.responses import PlainTextResponse
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.concurrency import run_in_threadpool
 
 from app.core.config import Settings, get_settings, load_environment
+from app.core.database import SessionLocal
+from app.core.initial_admin import ensure_initial_admin
 from app.router import register_routers
 
 logger = logging.getLogger(__name__)
@@ -20,6 +23,11 @@ def configure_logging(settings: Settings) -> None:
     )
 
 
+def initialize_admin(settings: Settings) -> None:
+    with SessionLocal() as session:
+        ensure_initial_admin(session, settings)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     settings: Settings = app.state.settings
@@ -28,6 +36,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         settings.APP_NAME,
         settings.APP_ENV.value,
     )
+    await run_in_threadpool(initialize_admin, settings)
     yield
     logger.info(
         'event="application_shutdown" app_name=%r message="shutting down application"',

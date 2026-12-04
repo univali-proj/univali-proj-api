@@ -340,15 +340,17 @@ continuam locais.
 
 Para as migrações do banco de dados, usamos o Alembic. Certifique-se de usar `alembic upgrade head` para que seu banco esteja na versão mais recente. As migrações estão localizadas em `alembic/versions`.
 
-Antes de executar a migração do administrador inicial, defina `ADMIN_EMAIL` e
-`ADMIN_PASSWORD` no ambiente da migração. Em desenvolvimento, eles podem ficar
-no `.env.local`; em produção e testes, devem ser variáveis de ambiente. A senha
-deve ter entre 6 e 128 caracteres e é armazenada apenas como hash. A migração
-cria um administrador ativo com ID `0`, nome `Admin` e sem cliente Stripe;
-o e-mail é usado para login. Ela exige uma conexão com o banco e falha se o ID
-ou o e-mail já estiver em uso. A migração não oferece downgrade automático,
-para evitar apagar uma conta que possa ter sido alterada ou utilizada.
-Após executar a migração, alterar essas variáveis não atualiza a conta criada.
+Após aplicar as migrações, a inicialização da aplicação cria um administrador
+ativo com ID `0`, nome `Admin` e sem cliente Stripe, caso ainda não exista um
+usuário com esse ID. Para a primeira inicialização, defina `ADMIN_EMAIL` e
+`ADMIN_PASSWORD` no ambiente da aplicação. Em desenvolvimento, eles podem ficar
+no `.env.local`; em produção e testes, devem ser variáveis de ambiente. O e-mail
+deve ser válido e a senha deve ter entre 6 e 128 caracteres; ela é armazenada
+apenas como hash. Se o e-mail pertencer a outro usuário, a inicialização falha.
+Se o ID `0` já existir, a conta não é modificada e as credenciais não são
+necessárias. Alterar essas variáveis posteriormente não atualiza a conta criada.
+A revisão antiga da migração é preservada para bancos existentes, mas não cria
+mais usuários em bancos novos nem oferece downgrade automático.
 
 Caso faça uma entidade do banco, como as que estão em `app/models`, e precise fazer uma migração do banco de dados, use `alembic revision --autogenerate -m "Mensagem em inglês sobre o que a migração faz"`.
 
